@@ -1,7 +1,9 @@
+import arabic_reshaper
 import hashlib
 import json
 import logging
 import math
+import openpyxl
 import os
 import random
 import re
@@ -14,18 +16,14 @@ import traceback
 import urllib.parse
 import webbrowser
 import zipfile
+from bidi.algorithm import get_display
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-
-import arabic_reshaper
-import openpyxl
-from bidi.algorithm import get_display
 from fpdf import FPDF, XPos, YPos
 from PIL import Image, ImageDraw, ImageFont
 
-# ==============================================================================
-# 1. ENVIRONNEMENT, JOURNAUX ET PONTS MATÉRIELS
-# ==============================================================================
+# ================= 1. ENVIRONNEMENT, JOURNAUX ET PONTS MATÉRIELS  =======================
+
 
 DEBUG = False
 if DEBUG:
@@ -152,7 +150,6 @@ _AR_RAW_RE = re.compile('[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]')
 
 
 def ar_visual(text, shaper=None) -> str:
-    """Met en forme le texte arabe pour le rendu visuel."""
     if text is None:
         return ''
     if not isinstance(text, str):
@@ -165,10 +162,9 @@ def ar_visual(text, shaper=None) -> str:
     except Exception:
         return text
 
+# ========================= 2. CONSTANTES UNIQUES ================================
 
-# ==============================================================================
-# 2. CONSTANTES UNIQUES (100% FRANÇAIS, PARITÉ MAGPRO DESKTOP)
-# ==============================================================================
+
 class AppConstants:
     APP_NAME = 'MagPro Mobile'
     APP_VERSION = '8.1.0'
@@ -302,18 +298,18 @@ class AppConstants:
     }
 
     MODE_TITLES = {
-        'sale': 'Vente (BV)',
-        'purchase': 'Achat (BA)',
-        'invoice_sale': 'Facture (FC)',
-        'invoice_purchase': 'Fact. Achat (FF)',
-        'proforma': 'Proforma (FP)',
-        'order_purchase': 'Commande (DP)',
-        'return_sale': 'Retour Client (RC)',
-        'return_purchase': 'Retour Fourn. (RF)',
-        'stock_in': "Bon d'Entrée (BE)",
-        'stock_out': 'Bon de Sortie (BS)',
-        'transfer': 'Transfert (TR)',
-        'initial_stock': 'Stock Initial (BI)',
+        'sale': 'Bon de Vente',
+        'purchase': "Bon d'Achat",
+        'invoice_sale': 'Facture Vente',
+        'invoice_purchase': 'Facture Achat',
+        'proforma': 'Facture Proforma',
+        'order_purchase': 'Bon de Commande',
+        'return_sale': 'Retour Client',
+        'return_purchase': 'Retour Fournisseur',
+        'stock_in': "Bon d'Entrée",
+        'stock_out': 'Bon de Sortie',
+        'transfer': 'Transfert de Stock',
+        'initial_stock': 'Stock Initial',
         'manage_products': 'Produits',
         'client_payment': 'Versement',
         'supplier_payment': 'Règlement',
@@ -454,12 +450,10 @@ class AppConstants:
     def is_unlimited_stock(cls, qty) -> bool:
         return FinancialEngine.to_decimal(qty) <= Decimal(str(cls.UNLIMITED_STOCK_THRESHOLD))
 
+# ================================= 3. MOTEUR DE CALCUL UNIQUE =============================================
 
-# ==============================================================================
-# 3. MOTEUR DE CALCUL UNIQUE (100% PARITÉ MAGPRO DESKTOP)
-# ==============================================================================
+
 class FinancialEngine:
-    """Fonction de calcul unique pour panier, paiement, stats, PDF et tickets."""
 
     TWO_PLACES = Decimal('0.01')
     FOUR_PLACES = Decimal('0.0001')
@@ -701,10 +695,9 @@ class FinancialEngine:
             res.append('centimes' if decimal_part > 1 else 'centime')
         return ' '.join(res).strip().replace(' -', '-')
 
+# ======================= 4. BASE DE DONNÉES SQLITE AUTONOME =======================================================
 
-# ==============================================================================
-# 4. BASE DE DONNÉES SQLITE AUTONOME (SCHÉMA PROPRE & RECALCUL CHRONOLOGIQUE)
-# ==============================================================================
+
 class DatabaseManager:
     def __init__(self, db_name: str = AppConstants.DB_NAME):
         if platform == 'android' and PythonActivity is not None:
@@ -1006,7 +999,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Authentification & Paramètres ---
     def login(self, password: str) -> dict | None:
         conn = self.get_connection()
         try:
@@ -1058,7 +1050,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Familles ---
     def get_families(self) -> list:
         conn = self.get_connection()
         try:
@@ -1095,7 +1086,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Numérotation des documents ---
     def peek_next_doc_number(self, doc_type: str, cur=None) -> str:
         now = datetime.now()
         suffix = now.strftime('%Y') if doc_type in AppConstants.YEARLY_RESET_SEQUENCES else now.strftime('%d%m')
@@ -1135,7 +1125,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Produits ---
     def get_products(self, limit: int = 50, offset: int = 0, search_query: str = '', family_filter: str = AppConstants.FAM_ALL, include_default: bool = False) -> list:
         conn = self.get_connection()
         try:
@@ -1480,7 +1469,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Tiers (Clients & Fournisseurs) ---
     def get_entities(self, entity_type: str = AppConstants.ENTITY_CLIENT, search_query: str = '', limit: int = 50, offset: int = 0, sort_by: str = 'name', active_ids: list | None = None) -> list:
         conn = self.get_connection()
         try:
@@ -1603,7 +1591,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Moteur Chronologique de Recalcul Stock & PMP (parité Desktop) ---
     def recalculate_stock_for_product(self, product_id: int, cursor: sqlite3.Cursor):
         if AppConstants.is_default_product(product_id):
             return
@@ -2089,7 +2076,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Dépenses / Charges ---
     def save_expense(self, description: str, amount, category: str, recorded_by: str, expense_id: int | None = None, date_str: str | None = None) -> int:
         amt = FinancialEngine.quantize_money(amount)
         if amt <= Decimal('0') or amt >= AppConstants.MAX_AMOUNT_LIMIT:
@@ -2138,7 +2124,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Historique & Détails ---
     def get_operations_history(
         self,
         start_date: str,
@@ -2276,7 +2261,6 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    # --- Statistiques Financières (100% parité Desktop) ---
     def get_comprehensive_stats(self, start_date: str, end_date: str) -> dict:
         conn = self.get_connection()
         stats = {
@@ -2415,10 +2399,9 @@ class DatabaseManager:
 
         return {k: FinancialEngine.quantize_money(v) for k, v in stats.items()}
 
+# ==================== 5. GÉNÉRATEUR PDF A4 & IMPRESSION THERMIQUE BLUETOOTH 80 MM =========================
 
-# ==============================================================================
-# 5. GÉNÉRATEUR PDF A4 & IMPRESSION THERMIQUE BLUETOOTH 80 MM
-# ==============================================================================
+
 class PDF(FPDF):
     def __init__(self, *args, **kwargs):
         logging.getLogger('fontTools').setLevel(logging.ERROR)
@@ -2466,19 +2449,22 @@ class PDF(FPDF):
     def header(self):
         if self.page_no() != 1:
             return
-        store_name = self.smart_text(self.store_info.get('store_name', AppConstants.APP_NAME))
         doc_type = self.doc_info.get('doc_type')
         if doc_type in (AppConstants.DOC_CLIENT_PAY, AppConstants.DOC_SUPPLIER_PAY):
-            dh = self._draw_logo_box(0, 8, 32, 16, center_x=True)
-            self.set_y(10 + (dh + 2 if dh > 0 else 0))
-            self.set_font('arabic', 'B', 20)
-            self.cell(0, 10, store_name, new_x=XPos.LMARGIN, new_y=YPos.NEXT, align='C')
-            self.ln(4)
             return
 
+        store_name = self.smart_text(self.store_info.get('store_name', AppConstants.APP_NAME))
+        is_commercial_doc = doc_type in (
+            AppConstants.DOC_FF,
+            AppConstants.DOC_FP,
+            AppConstants.DOC_FC,
+            AppConstants.DOC_DP,
+        )
+
         info_lines = []
-        if (act := self.smart_text(self.store_info.get('store_activity'))):
-            info_lines.append(act)
+        if is_commercial_doc:
+            if (act := self.smart_text(self.store_info.get('store_activity'))):
+                info_lines.append(act)
         if (addr := self.smart_text(self.store_info.get('store_address'))):
             info_lines.append(addr)
         pe = ' / '.join(
@@ -2493,7 +2479,7 @@ class PDF(FPDF):
         if pe:
             info_lines.append(pe)
 
-        if doc_type not in (AppConstants.DOC_BV, AppConstants.DOC_BA):
+        if is_commercial_doc:
             rn = ' / '.join(
                 filter(
                     None,
@@ -2560,30 +2546,33 @@ class PDF(FPDF):
         )
         if cpe:
             c_lines.append(cpe)
-        crn = ' / '.join(
-            filter(
-                None,
-                [
-                    f"RC : {self.entity_info.get('rc')}" if self.entity_info.get('rc') else None,
-                    f"NIF : {self.entity_info.get('nif')}" if self.entity_info.get('nif') else None,
-                ],
+
+        if is_commercial_doc:
+            crn = ' / '.join(
+                filter(
+                    None,
+                    [
+                        f"RC : {self.entity_info.get('rc')}" if self.entity_info.get('rc') else None,
+                        f"NIF : {self.entity_info.get('nif')}" if self.entity_info.get('nif') else None,
+                    ],
+                )
             )
-        )
-        if crn:
-            c_lines.append(crn)
-        cnn = ' / '.join(
-            filter(
-                None,
-                [
-                    f"N.Art : {self.entity_info.get('nai')}" if self.entity_info.get('nai') else None,
-                    f"NIS : {self.entity_info.get('nis')}" if self.entity_info.get('nis') else None,
-                ],
+            if crn:
+                c_lines.append(crn)
+            cnn = ' / '.join(
+                filter(
+                    None,
+                    [
+                        f"N.Art : {self.entity_info.get('nai')}" if self.entity_info.get('nai') else None,
+                        f"NIS : {self.entity_info.get('nis')}" if self.entity_info.get('nis') else None,
+                    ],
+                )
             )
-        )
-        if cnn:
-            c_lines.append(cnn)
-        if doc_type not in (AppConstants.DOC_BV, AppConstants.DOC_BA) and self.entity_info.get('rib'):
-            c_lines.append(f"RIB : {self.smart_text(self.entity_info.get('rib'))}")
+            if cnn:
+                c_lines.append(cnn)
+            if self.entity_info.get('rib'):
+                c_lines.append(f"RIB : {self.smart_text(self.entity_info.get('rib'))}")
+
         if self.doc_info.get('payment_method'):
             c_lines.append(f"Mode de Paiement : {self.smart_text(self.doc_info.get('payment_method'))}")
 
@@ -2741,102 +2730,155 @@ class PDF(FPDF):
     def draw_financial_receipt(self, op_label: str, op_datetime: str, note_txt: str, amount_val, recipient_sig: str = ''):
         x0 = self.l_margin
         w_box = self.w - self.l_margin - self.r_margin
-        y0 = self.get_y() + 4
+        y0 = 18.0
 
-        self.set_draw_color(90, 110, 140)
+        dh = self._draw_logo_box(x0 + 6, y0 + 5, 14, 12, center_x=False)
+        store_x = x0 + 22 if dh > 0 else x0 + 6
+
+        store_name = self.smart_text(self.store_info.get('store_name', AppConstants.APP_NAME))
+        self.set_text_color(0, 0, 0)
+        self.set_font('arabic', 'B', 12)
+        self.set_xy(store_x, y0 + 5.5)
+        self.cell(110, 6, store_name, border=0, align='L')
+
+        sub_parts = []
+        if (s_addr := self.smart_text(self.store_info.get('store_address'))):
+            sub_parts.append(s_addr)
+        if (s_phone := str(self.store_info.get('store_phone') or '').strip()):
+            sub_parts.append(f'Tél: {s_phone}')
+        if sub_parts:
+            self.set_font('arabic', '', 8.5)
+            self.set_text_color(70, 70, 70)
+            self.set_xy(store_x, y0 + 11.5)
+            self.cell(115, 5, ' | '.join(sub_parts), border=0, align='L')
+
+        user_name = self.smart_text(self.doc_info.get('user_name', AppConstants.ADMIN_USERNAME))
+        self.set_text_color(0, 0, 0)
+        self.set_font('arabic', '', 9)
+        self.set_xy(x0 + w_box - 72, y0 + 5.5)
+        self.cell(66, 5.5, f'Le: {op_datetime}', border=0, align='R')
+
+        self.set_font('arabic', '', 8.5)
+        self.set_text_color(70, 70, 70)
+        self.set_xy(x0 + w_box - 72, y0 + 11.5)
+        self.cell(66, 5, f'Par: {user_name}', border=0, align='R')
+
+        self.set_draw_color(0, 0, 0)
+        self.set_line_width(0.3)
+        self.line(x0 + 6, y0 + 20, x0 + w_box - 6, y0 + 20)
+
+        self.set_text_color(0, 0, 0)
+        cur_y = y0 + 26
+        self.set_font('arabic', 'B', 14)
+        self.set_xy(x0, cur_y)
+        self.cell(w_box, 7, self.smart_text(op_label.upper()), border=0, align='C')
+        cur_y += 13
+
+        amt_w = 66
+        amt_h = 13.5
+        amt_x = x0 + w_box - amt_w - 6
+        amt_y = cur_y - 1
+
+        self.set_draw_color(0, 0, 0)
         self.set_line_width(0.35)
-
-        hdr_h = 14
-        self.set_fill_color(235, 240, 247)
-        self.rect(x0, y0, w_box, hdr_h, style='DF')
-
-        doc_num = self.doc_info.get('doc_number', '')
-        self.set_font('arabic', 'B', 11)
-        self.set_xy(x0 + 4, y0 + 3)
-        self.cell(105, 8, self.smart_text(f'{op_label.upper()}   N° : {doc_num}'), border=0, align='L')
-
-        amt_w, amt_h = 70, 9
-        amt_x = x0 + w_box - amt_w - 4
-        amt_y = y0 + 2.5
-        self.set_fill_color(255, 255, 255)
+        self.set_fill_color(242, 245, 249)
         self.rect(amt_x, amt_y, amt_w, amt_h, style='DF')
-        self.set_font('arabic', 'B', 11)
+        self.set_font('arabic', 'B', 13.5)
         self.set_xy(amt_x, amt_y)
-        self.cell(amt_w, amt_h, f'# {FinancialEngine.format_money(amount_val)} #', border=0, align='C')
+        self.cell(amt_w, amt_h, FinancialEngine.format_money(amount_val), border=0, align='C')
 
-        self.set_draw_color(195, 205, 220)
-        self.set_line_width(0.25)
-        cur_y = y0 + hdr_h + 6
+        self.set_font('arabic', '', 9.5)
+        self.set_xy(x0 + 6, cur_y + 1)
+        self.cell(20, 5.5, 'Montant :', border=0, align='L')
+
+        words_w = max(40, amt_x - (x0 + 26) - 4)
+        self.set_font('arabic', 'B', 9.5)
+        self.set_xy(x0 + 26, cur_y + 1)
+        self.multi_cell(words_w, 5.5, self.smart_text(self.amount_in_words), border=0, align='L')
+
+        cur_y = max(amt_y + amt_h, self.get_y()) + 6
 
         dt_code = self.doc_info.get('doc_type', '')
         ent_name = self.entity_info.get('name', '')
-        if dt_code == AppConstants.DOC_SUPPLIER_PAY:
-            lbl_party, lbl_w = "Payé à l'ordre de :", 34
-        else:
-            lbl_party, lbl_w = 'Reçu de :', 19
-        self.set_font('arabic', '', 10)
-        self.set_xy(x0 + 5, cur_y)
-        self.cell(lbl_w, 6, lbl_party, border=0, align='L')
-        self.set_font('arabic', 'B', 10.5)
-        self.cell(w_box - lbl_w - 10, 6, self.smart_text(ent_name), border=0, align='L')
-        cur_y += 7
-        self.line(x0 + 5, cur_y, x0 + w_box - 5, cur_y)
-        cur_y += 5
-
-        self.set_font('arabic', '', 10)
-        self.set_xy(x0 + 5, cur_y)
-        self.cell(26, 6, 'La somme de :', border=0, align='L')
-        self.set_font('arabic', 'B', 10)
-        self.set_xy(x0 + 31, cur_y)
-        self.multi_cell(w_box - 36, 6, self.smart_text(self.amount_in_words), border=0, align='L')
-        cur_y = max(cur_y + 7, self.get_y() + 1)
-        self.line(x0 + 5, cur_y, x0 + w_box - 5, cur_y)
-        cur_y += 5
-
-        clean_note = str(note_txt or '').strip() or op_label
-        self.set_font('arabic', '', 10)
-        self.set_xy(x0 + 5, cur_y)
-        self.cell(14, 6, 'Motif :', border=0, align='L')
-        self.set_xy(x0 + 19, cur_y)
-        self.multi_cell(w_box - 24, 6, self.smart_text(clean_note), border=0, align='L')
-        cur_y = max(cur_y + 7, self.get_y() + 1)
-        self.line(x0 + 5, cur_y, x0 + w_box - 5, cur_y)
-        cur_y += 5
-
-        lieu = self.smart_text(self.store_info.get('store_address', '') or self.store_info.get('store_name', ''))
-        meta_left = f'Fait à : {lieu}' if lieu else ''
-        self.set_font('arabic', '', 9.5)
-        self.set_xy(x0 + 5, cur_y)
-        self.cell(105, 6, meta_left, border=0, align='L')
-        self.set_font('arabic', 'B', 9.5)
-        self.cell(w_box - 115, 6, f'Le : {op_datetime}', border=0, align='R')
-        cur_y += 10
-
-        if self.balance_data:
-            strip_h = 10
-            self.set_draw_color(170, 185, 205)
-            self.set_fill_color(246, 248, 251)
-            self.rect(x0, cur_y, w_box, strip_h, style='DF')
-            col3 = w_box / 3.0
-            self.set_font('arabic', '', 8.5)
-            self.set_xy(x0 + 3, cur_y + 1.5)
-            self.cell(col3 - 4, 7, f"Ancien Solde : {FinancialEngine.format_money(self.balance_data['old_balance'])}", border=0, align='L')
-            self.cell(col3, 7, f"Opération : {FinancialEngine.format_money(self.balance_data['transaction_amount'])}", border=0, align='C')
-            self.set_font('arabic', 'B', 8.5)
-            self.cell(col3 - 2, 7, f"Nouveau Solde : {FinancialEngine.format_money(self.balance_data['new_balance'])}", border=0, align='R')
-            cur_y += strip_h
-
-        self.set_draw_color(60, 80, 110)
-        self.set_line_width(0.55)
-        self.rect(x0, y0, w_box, cur_y - y0)
+        lbl_party = 'Fournisseur :' if dt_code == AppConstants.DOC_SUPPLIER_PAY else 'Client :'
 
         self.set_draw_color(0, 0, 0)
+        self.set_line_width(0.25)
+
+        self.set_font('arabic', '', 9.5)
+        self.set_xy(x0 + 6, cur_y)
+        self.cell(32, 6, lbl_party, border=0, align='L')
+        self.set_font('arabic', 'B', 11)
+        self.set_xy(x0 + 38, cur_y)
+        self.multi_cell(w_box - 44, 6, self.smart_text(ent_name), border=0, align='L')
+        cur_y = max(cur_y + 6.5, self.get_y() + 0.5)
+        self.line(x0 + 6, cur_y, x0 + w_box - 6, cur_y)
+        cur_y += 4.5
+
+        clean_note = str(note_txt or '').strip() or op_label
+        self.set_font('arabic', '', 9.5)
+        self.set_xy(x0 + 6, cur_y)
+        self.cell(32, 6, 'Motif :', border=0, align='L')
+        self.set_xy(x0 + 38, cur_y)
+        self.multi_cell(w_box - 44, 6, self.smart_text(clean_note), border=0, align='L')
+        cur_y = max(cur_y + 6.5, self.get_y() + 0.5)
+        self.line(x0 + 6, cur_y, x0 + w_box - 6, cur_y)
+        cur_y += 8
+
+        if self.balance_data:
+            tbl_x = x0 + 6
+            tbl_w = w_box - 12
+            col3 = tbl_w / 3.0
+            mid_hdr = self.doc_info.get('mid_col_label', 'VERSEMENT')
+
+            self.set_draw_color(0, 0, 0)
+            self.set_line_width(0.3)
+            self.set_fill_color(240, 244, 248)
+            self.set_font('arabic', 'B', 8.5)
+            self.set_xy(tbl_x, cur_y)
+            self.cell(col3, 6.5, 'ANCIEN SOLDE', border=1, align='C', fill=True)
+            self.cell(col3, 6.5, self.smart_text(mid_hdr), border=1, align='C', fill=True)
+            self.cell(col3, 6.5, 'NOUVEAU SOLDE', border=1, align='C', fill=True)
+            cur_y += 6.5
+
+            self.set_fill_color(255, 255, 255)
+            self.set_font('arabic', 'B', 9.5)
+            self.set_xy(tbl_x, cur_y)
+            self.cell(col3, 9, FinancialEngine.format_money(self.balance_data['old_balance']), border=1, align='C', fill=True)
+            self.cell(col3, 9, FinancialEngine.format_money(amount_val), border=1, align='C', fill=True)
+            self.cell(col3, 9, FinancialEngine.format_money(self.balance_data['new_balance']), border=1, align='C', fill=True)
+            cur_y += 14.5
+
+            cur_bal = FinancialEngine.to_decimal(self.balance_data.get('current_balance', self.balance_data['new_balance']))
+            self.set_draw_color(0, 0, 0)
+            self.set_line_width(0.35)
+            self.set_fill_color(255, 255, 255)
+            self.rect(tbl_x, cur_y, tbl_w, 12, style='DF')
+
+            self.set_font('arabic', 'B', 10.5)
+            self.set_text_color(0, 0, 0)
+            self.set_xy(tbl_x + 5, cur_y + 2)
+            self.cell(50, 8, 'SOLDE ACTUEL :', border=0, align='L')
+
+            if cur_bal > 0:
+                self.set_text_color(195, 0, 0)
+            else:
+                self.set_text_color(0, 140, 50)
+            self.set_font('arabic', 'B', 12)
+            self.set_xy(tbl_x + 55, cur_y + 2)
+            self.cell(tbl_w - 60, 8, FinancialEngine.format_money(cur_bal), border=0, align='R')
+            self.set_text_color(0, 0, 0)
+            cur_y += 12
+
+        cur_y += 6
+        self.set_draw_color(0, 0, 0)
+        self.set_line_width(0.6)
+        self.rect(x0, y0, w_box, cur_y - y0)
         self.set_line_width(0.2)
 
+# ======================== 6. LANGAGE KV & WIDGETS PERSONNALISÉS =================================
 
-# ==============================================================================
-# 6. LANGAGE KV & WIDGETS PERSONNALISÉS (SAISIE ARABE / RECYCLEVIEW FLUIDE)
-# ==============================================================================
+
 KV_BUILDER = '''
 <LeftButtonsContainer>:
     adaptive_width: True
@@ -3432,7 +3474,6 @@ class NoMenuTextField(MDTextField):
 
 
 class SmartTextField(MDTextField):
-    """Champ de texte conservant le texte logique brut tout en affichant l'arabe mis en forme."""
 
     def __init__(self, **kwargs):
         self._raw_text = ''
@@ -3825,10 +3866,9 @@ class MgmtEntityRecycleView(_SmoothRecycleView):
             self.loading_lock = True
             app.load_more_entities(reset=False)
 
+# ========================== 7. APPLICATION PRINCIPALE ==========================================
 
-# ==============================================================================
-# 7. APPLICATION PRINCIPALE (StockApp - MAGPRO MOBILE v8.1.4)
-# ==============================================================================
+
 class StockApp(MDApp):
     is_seller_mode = BooleanProperty(False)
 
@@ -3889,11 +3929,6 @@ class StockApp(MDApp):
     def fix_text(self, text) -> str:
         return ar_visual(text)
 
-
-
-    # --------------------------------------------------------------------------
-    # 7.0 FABRIQUE UI UNIFIÉE (DESIGN SYSTEM 10/10 SANS DUPLICATION)
-    # --------------------------------------------------------------------------
     def _fit_dialog(self, dlg, top_pad: float = 16, side_pad: float = 14, bottom_pad: float = 12, spacer_top: float = 8):
         if not dlg:
             return
@@ -4176,12 +4211,15 @@ class StockApp(MDApp):
                 self.radius = [9]
                 self.elevation = 0
                 self.ripple_behavior = True
+                self.padding = [dp(2), 0]
                 self._lbl = MDLabel(
                     text=self.text,
                     bold=True,
-                    font_size='11.5sp',
+                    font_size='11sp',
                     halign='center',
                     valign='middle',
+                    max_lines=1,
+                    shorten=False,
                     theme_text_color='Custom',
                     text_color=self.text_color,
                 )
@@ -4208,9 +4246,10 @@ class StockApp(MDApp):
             'hier': _PeriodPill(text='HIE', on_release=lambda x: on_filter('hier')),
             'semaine': _PeriodPill(text='SEM', on_release=lambda x: on_filter('semaine')),
             'mois': _PeriodPill(text='MOI', on_release=lambda x: on_filter('mois')),
+            'tout': _PeriodPill(text='TOU', on_release=lambda x: on_filter('tout')),
             'custom': _PeriodPill(text='CAL', on_release=on_calendar),
         }
-        for key in ('auj', 'hier', 'semaine', 'mois', 'custom'):
+        for key in ('auj', 'hier', 'semaine', 'mois', 'tout', 'custom'):
             tabs_container.add_widget(btns[key])
         return tabs_container, btns
 
@@ -4552,9 +4591,6 @@ class StockApp(MDApp):
         Clock.schedule_once(_apply_exact_scroll, 0)
         Clock.schedule_once(_release_scroll_lock, 0.02)
 
-    # --------------------------------------------------------------------------
-    # 7.1 CYCLE DE VIE, LICENCE & PERMISSIONS ANDROID
-    # --------------------------------------------------------------------------
     def build(self):
         Builder.load_string(KV_BUILDER)
         self.title = AppConstants.APP_NAME
@@ -4807,7 +4843,6 @@ class StockApp(MDApp):
                 return True
         return False
 
-    # --- Gestion Licence / Essai ---
     def get_device_id(self) -> str:
         if platform == 'android':
             try:
@@ -5326,9 +5361,6 @@ class StockApp(MDApp):
                     self.online_act_btn.disabled = False
             Clock.schedule_once(timeout_ui, 0)
 
-    # --------------------------------------------------------------------------
-    # 7.2 CONNEXION & MOT DE PASSE
-    # --------------------------------------------------------------------------
     def _build_login_screen(self):
         screen = MDScreen(name='login')
         screen.md_bg_color = (0.92, 0.95, 0.99, 1)
@@ -5571,9 +5603,6 @@ class StockApp(MDApp):
             on_confirm=lambda: self.stop(),
         )
 
-    # --------------------------------------------------------------------------
-    # 7.3 TABLEAU DE BORD & STATISTIQUES FINANCIÈRES (CALCUL ASYNCHRONE)
-    # --------------------------------------------------------------------------
     def _build_dashboard_screen(self):
         screen = MDScreen(name='dashboard')
         screen.md_bg_color = (0.95, 0.96, 0.98, 1)
@@ -5655,18 +5684,42 @@ class StockApp(MDApp):
         badge = self._ui_icon_pill(icon, (1, 1, 1, 0.85), icon_color, size_dp=50, radius=25, icon_size='30sp')
         badge.pos_hint = {'center_x': 0.5}
         card.add_widget(badge)
-        card.add_widget(
-            MDLabel(
-                text=text,
-                halign='center',
-                valign='middle',
-                bold=True,
-                font_size='12.5sp',
-                theme_text_color='Custom',
-                text_color=(0.15, 0.17, 0.22, 1),
-                adaptive_height=True,
-            )
+        lbl = MDLabel(
+            text=text,
+            halign='center',
+            valign='middle',
+            bold=True,
+            font_size='12.5sp',
+            theme_text_color='Custom',
+            text_color=(0.15, 0.17, 0.22, 1),
+            size_hint=(1, None),
+            height=dp(26),
+            max_lines=1,
+            shorten=False,
         )
+
+        def _fit_dash_label(*_):
+            if card.width <= 0:
+                return
+            max_w = max(dp(20), card.width - dp(16))
+            cur_sp = 12.5
+            min_sp = 9.5
+            lbl.shorten = False
+            lbl.text_size = (None, None)
+            lbl.font_size = f'{cur_sp}sp'
+            lbl.texture_update()
+            while lbl.texture_size[0] > max_w and cur_sp > min_sp:
+                cur_sp = max(min_sp, cur_sp - 0.5)
+                lbl.font_size = f'{cur_sp}sp'
+                lbl.texture_update()
+            lbl.text_size = (max_w, dp(26))
+            if lbl.texture_size[0] > max_w:
+                lbl.shorten = True
+                lbl.shorten_from = 'right'
+
+        card.bind(width=_fit_dash_label)
+        Clock.schedule_once(_fit_dash_label, 0)
+        card.add_widget(lbl)
         return card
 
     def update_dashboard_layout(self):
@@ -5697,29 +5750,29 @@ class StockApp(MDApp):
             c_de = ((0.99, 0.88, 0.88, 1), (0.8, 0.05, 0.05, 1))
 
             if self.is_seller_mode:
-                self.buttons_container.add_widget(self._create_dash_btn('cart', 'VENTE (BV)', c_bv[0], c_bv[1], lambda x: self.open_mode('sale')))
+                self.buttons_container.add_widget(self._create_dash_btn('cart', 'BON DE VENTE', c_bv[0], c_bv[1], lambda x: self.open_mode('sale')))
                 grid = MDGridLayout(cols=2, spacing=dp(10), adaptive_height=True)
                 grid.add_widget(self._create_dash_btn('keyboard-return', 'RETOUR CLIENT', c_rc[0], c_rc[1], lambda x: self.open_mode('return_sale')))
                 grid.add_widget(self._create_dash_btn('account-group', 'CLIENTS', c_cl[0], c_cl[1], lambda x: self.open_entity_manager(AppConstants.ENTITY_CLIENT)))
                 self.buttons_container.add_widget(grid)
             else:
                 grid = MDGridLayout(cols=2, spacing=dp(10), adaptive_height=True)
-                grid.add_widget(self._create_dash_btn('cart', 'VENTE (BV)', c_bv[0], c_bv[1], lambda x: self.open_mode('sale')))
-                grid.add_widget(self._create_dash_btn('truck', 'ACHAT (BA)', c_ba[0], c_ba[1], lambda x: self.open_mode('purchase')))
-                grid.add_widget(self._create_dash_btn('file-document', 'FACTURE (FC)', c_fc[0], c_fc[1], lambda x: self.open_mode('invoice_sale')))
-                grid.add_widget(self._create_dash_btn('file-document-edit', 'FACT. ACHAT (FF)', c_ff[0], c_ff[1], lambda x: self.open_mode('invoice_purchase')))
-                grid.add_widget(self._create_dash_btn('file-document-outline', 'PROFORMA (FP)', c_fp[0], c_fp[1], lambda x: self.open_mode('proforma')))
-                grid.add_widget(self._create_dash_btn('clipboard-list', 'COMMANDE (DP)', c_dp[0], c_dp[1], lambda x: self.open_mode('order_purchase')))
-                grid.add_widget(self._create_dash_btn('tray-arrow-up', 'SORTIE (BS)', c_bs[0], c_bs[1], lambda x: self.open_mode('stock_out')))
-                grid.add_widget(self._create_dash_btn('tray-arrow-down', 'ENTRÉE (BE)', c_be[0], c_be[1], lambda x: self.open_mode('stock_in')))
-                grid.add_widget(self._create_dash_btn('keyboard-return', 'RETOUR CL.', c_rc[0], c_rc[1], lambda x: self.open_mode('return_sale')))
-                grid.add_widget(self._create_dash_btn('undo', 'RETOUR FR.', c_rf[0], c_rf[1], lambda x: self.open_mode('return_purchase')))
-                grid.add_widget(self._create_dash_btn('transfer', 'TRANSFERT (TR)', c_tr[0], c_tr[1], lambda x: self.open_mode('transfer')))
+                grid.add_widget(self._create_dash_btn('cart', 'BON DE VENTE', c_bv[0], c_bv[1], lambda x: self.open_mode('sale')))
+                grid.add_widget(self._create_dash_btn('truck', "BON D'ACHAT", c_ba[0], c_ba[1], lambda x: self.open_mode('purchase')))
+                grid.add_widget(self._create_dash_btn('file-document', 'FACTURE VENTE', c_fc[0], c_fc[1], lambda x: self.open_mode('invoice_sale')))
+                grid.add_widget(self._create_dash_btn('file-document-edit', 'FACTURE ACHAT', c_ff[0], c_ff[1], lambda x: self.open_mode('invoice_purchase')))
+                grid.add_widget(self._create_dash_btn('file-document-outline', 'FACTURE PROFORMA', c_fp[0], c_fp[1], lambda x: self.open_mode('proforma')))
+                grid.add_widget(self._create_dash_btn('clipboard-list', 'BON DE COMMANDE', c_dp[0], c_dp[1], lambda x: self.open_mode('order_purchase')))
+                grid.add_widget(self._create_dash_btn('tray-arrow-up', 'BON DE SORTIE', c_bs[0], c_bs[1], lambda x: self.open_mode('stock_out')))
+                grid.add_widget(self._create_dash_btn('tray-arrow-down', "BON D'ENTRÉE", c_be[0], c_be[1], lambda x: self.open_mode('stock_in')))
+                grid.add_widget(self._create_dash_btn('keyboard-return', 'RETOUR CLIENT', c_rc[0], c_rc[1], lambda x: self.open_mode('return_sale')))
+                grid.add_widget(self._create_dash_btn('undo', 'RETOUR FOURNISSEUR', c_rf[0], c_rf[1], lambda x: self.open_mode('return_purchase')))
+                grid.add_widget(self._create_dash_btn('transfer', 'TRANSFERT DE STOCK', c_tr[0], c_tr[1], lambda x: self.open_mode('transfer')))
                 grid.add_widget(self._create_dash_btn('database-edit', 'PRODUITS', c_pr[0], c_pr[1], lambda x: self.open_mode('manage_products')))
                 grid.add_widget(self._create_dash_btn('account-group', 'CLIENTS', c_cl[0], c_cl[1], lambda x: self.open_entity_manager(AppConstants.ENTITY_CLIENT)))
                 grid.add_widget(self._create_dash_btn('truck-delivery', 'FOURNISSEURS', c_fo[0], c_fo[1], lambda x: self.open_entity_manager(AppConstants.ENTITY_SUPPLIER)))
                 self.buttons_container.add_widget(grid)
-                self.buttons_container.add_widget(self._create_dash_btn('cash-minus', 'DÉPENSES / CHARGES', c_de[0], c_de[1], lambda x: self.open_add_expense_dialog()))
+                self.buttons_container.add_widget(self._create_dash_btn('cash-minus', 'DÉPENSES & CHARGES', c_de[0], c_de[1], lambda x: self.open_add_expense_dialog()))
 
             for attr_name in (
                 'lbl_stat_caisse', 'lbl_stat_sales', 'lbl_stat_in', 'lbl_stat_purchases',
@@ -5975,6 +6028,9 @@ class StockApp(MDApp):
         elif filter_type == 'mois':
             start_d = today.replace(day=1)
             self.lbl_dashboard_date.text = 'Tableau de Bord (Ce mois)'
+        elif filter_type == 'tout':
+            start_d = datetime.strptime('2000-01-01', '%Y-%m-%d').date()
+            self.lbl_dashboard_date.text = 'Tableau de Bord (Tout le temps)'
         else:
             active_k = 'auj'
             self.lbl_dashboard_date.text = "Tableau de Bord (Aujourd'hui)"
@@ -6033,9 +6089,6 @@ class StockApp(MDApp):
             self.lbl_stat_profit.text = FinancialEngine.format_money(prof)
             self.lbl_stat_profit.text_color = (0.8, 0, 0, 1) if prof < 0 else (0, 0.55, 0.35, 1)
 
-    # --------------------------------------------------------------------------
-    # 7.4 ÉCRAN PRODUITS, RECHERCHE, FAMILLES & FICHE PRODUIT
-    # --------------------------------------------------------------------------
     def _create_modern_header(self, title: str, on_back, mode_icon: str = 'cart', on_right=None):
         class _ModernHeaderBar(MDCard):
             title = StringProperty('')
@@ -6725,7 +6778,6 @@ class StockApp(MDApp):
         self._fit_dialog(self.zoom_dialog)
         self.zoom_dialog.open()
 
-    # --- Sélecteur d'images unifié (Produits & Logo Magasin) ---
     def _open_image_picker(self, on_selected):
         self._pending_image_callback = on_selected
         if platform == 'android':
@@ -6865,7 +6917,6 @@ class StockApp(MDApp):
             return cand
         return ''
 
-    # --- Familles (Dialogues) ---
     def open_family_selector_dialog(self):
         families = [f for f in self.db.get_families() if f != AppConstants.FAM_ALL]
         full_list = [AppConstants.FAM_ALL] + families
@@ -6980,7 +7031,6 @@ class StockApp(MDApp):
                 return bc
         return '7' + ''.join(str(random.randint(0, 9)) for _ in range(12))
 
-    # --- Fiche Produit (Ajout / Modification / Suppression) ---
     def show_manage_product_dialog(self, product, prefilled_barcode: str = ''):
         if product and AppConstants.is_default_product(product):
             self.notify('Modification interdite (produit système).', 'error')
@@ -7032,7 +7082,6 @@ class StockApp(MDApp):
             padding=[0, dp(2), dp(2), dp(6)],
         )
 
-        # --- Section 1 : Informations Générales ---
         card_info = self._ui_section_card((1, 1, 1, 1), (0.88, 0.90, 0.94, 1), 'package-variant', 'Informations Générales')
         self.field_num = MDTextField(text=val_num, hint_text='N° Produit', size_hint_x=1, icon_right='pound')
         card_info.add_widget(self.field_num)
@@ -7159,7 +7208,6 @@ class StockApp(MDApp):
         card_info.add_widget(box_img)
         main_box.add_widget(card_info)
 
-        # --- Section 2 : Stock Initial ---
         card_stock = self._ui_section_card((0.96, 0.98, 1, 1), (0.82, 0.89, 0.97, 1), 'warehouse', 'Stock Initial', icon_color=(0.09, 0.44, 0.84, 1))
         row_stock = MDBoxLayout(orientation='horizontal', spacing=dp(10), adaptive_height=True)
         unlim_card = MDCard(
@@ -7203,7 +7251,6 @@ class StockApp(MDApp):
         card_stock.add_widget(row_stock)
         main_box.add_widget(card_stock)
 
-        # --- Section 3 : Prix d'Achat ---
         card_cost = self._ui_section_card((1, 0.96, 0.96, 1), (0.94, 0.80, 0.80, 1), 'cash-minus', "Prix d'Achat (Coût / PMP)", icon_color=(0.82, 0.16, 0.16, 1))
         self.field_cost = MDTextField(text=val_cost, hint_text="Prix d'achat (DA)", input_filter='float', text_color_normal=(0.82, 0.1, 0.1, 1), text_color_focus=(0.82, 0.1, 0.1, 1))
         if has_movements:
@@ -7213,7 +7260,6 @@ class StockApp(MDApp):
         card_cost.add_widget(self.field_cost)
         main_box.add_widget(card_cost)
 
-        # --- Section 4 : Prix de Vente ---
         card_selling = self._ui_section_card((0.95, 0.99, 0.96, 1), (0.74, 0.89, 0.79, 1), 'cash-plus', 'Prix de Vente', icon_color=(0.04, 0.58, 0.22, 1))
         self.field_p1 = MDTextField(text=val_p1, hint_text='Prix Détail (Client)', input_filter='float', text_color_normal=(0, 0.52, 0.15, 1), text_color_focus=(0, 0.65, 0.2, 1))
         card_selling.add_widget(self.field_p1)
@@ -7225,7 +7271,6 @@ class StockApp(MDApp):
         card_selling.add_widget(row_p23)
         main_box.add_widget(card_selling)
 
-        # --- Section 5 : Promotion ---
         self.chk_promo_active = MDCheckbox(active=val_is_promo, size_hint=(None, None), size=(dp(36), dp(36)), pos_hint={'center_y': 0.5})
         card_promo = self._ui_section_card((0.96, 0.93, 1, 1), (0.84, 0.76, 0.96, 1), 'sale', 'Promotion', icon_color=(0.75, 0.1, 0.25, 1), right_widget=self.chk_promo_active)
 
@@ -7438,9 +7483,6 @@ class StockApp(MDApp):
         if not is_edit:
             Clock.schedule_once(lambda dt: setattr(self.field_name, 'focus', True), 0.35)
 
-    # --------------------------------------------------------------------------
-    # 7.5 CONTRÔLE DE STOCK, PANIER & RÈGLES MÉTIER DESKTOP
-    # --------------------------------------------------------------------------
     def _is_negative_stock_enforced(self) -> bool:
         doc_type = AppConstants.get_doc_type_for_mode(self.current_mode)
         if doc_type == AppConstants.DOC_TR:
@@ -7910,9 +7952,13 @@ class StockApp(MDApp):
             self.dialog.dismiss()
         self.update_cart_button()
         self.notify('Article ajouté au panier.', 'success')
-        if hasattr(self, 'search_field') and self.search_field:
-            self.search_field.set_raw_value('')
-            self.load_more_products(reset=True)
+
+        def _refocus_search_keep_text(dt):
+            if hasattr(self, 'search_field') and self.search_field:
+                self.search_field.focus = True
+                self.search_field.cursor = (len(self.search_field.text), 0)
+
+        Clock.schedule_once(_refocus_search_keep_text, 0.15)
 
     def update_cart_button(self):
         doc_type = self.editing_doc_type or AppConstants.get_doc_type_for_mode(self.current_mode)
@@ -7954,9 +8000,6 @@ class StockApp(MDApp):
         if self.sm.current == 'cart':
             self.refresh_cart_screen_items()
 
-    # --------------------------------------------------------------------------
-    # 7.6 ÉCRAN PANIER & ÉDITION DES LIGNES
-    # --------------------------------------------------------------------------
     def _build_cart_screen(self):
         class _PillSelectorCard(MDCard):
             text = StringProperty('')
@@ -8651,9 +8694,6 @@ class StockApp(MDApp):
         )
         self.edit_dialog.open()
 
-    # --------------------------------------------------------------------------
-    # 7.7 PAIEMENT, TIMBRE FISCAL, CRÉDIT / EXCÉDENT & VALIDATION
-    # --------------------------------------------------------------------------
     def open_payment_dialog(self, x):
         now = time.time()
         if now - self._last_click_time < 0.8 or self.is_transaction_in_progress:
@@ -9192,9 +9232,6 @@ class StockApp(MDApp):
             self.play_sound('error')
             self._show_stock_error_dialog(str(exc))
 
-    # --------------------------------------------------------------------------
-    # 7.8 CLIENTS & FOURNISSEURS (SÉLECTION, GESTION, GPS, RIB, VERSEMENTS)
-    # --------------------------------------------------------------------------
     def show_entity_selection_dialog(self, x, next_action=None):
         self.pending_entity_next_action = next_action
         e_type = AppConstants.get_entity_type(self.current_mode)
@@ -10199,6 +10236,9 @@ class StockApp(MDApp):
         elif ftype == 'mois':
             s_d = today.replace(day=1)
             e_d = today
+        elif ftype == 'tout':
+            s_d = datetime.strptime('2000-01-01', '%Y-%m-%d').date()
+            e_d = today
         else:
             active_k = 'auj'
             s_d = e_d = today
@@ -10209,7 +10249,10 @@ class StockApp(MDApp):
         self.eh_start_date = str(s_d)
         self.eh_end_date = str(e_d)
         if getattr(self, 'lbl_eh_period', None):
-            self.lbl_eh_period.text = f"Date : {s_d.strftime('%d/%m/%Y')}" if s_d == e_d else f"Du {s_d.strftime('%d/%m/%Y')} au {e_d.strftime('%d/%m/%Y')}"
+            if active_k == 'tout':
+                self.lbl_eh_period.text = 'Période : Tout le temps'
+            else:
+                self.lbl_eh_period.text = f"Date : {s_d.strftime('%d/%m/%Y')}" if s_d == e_d else f"Du {s_d.strftime('%d/%m/%Y')} au {e_d.strftime('%d/%m/%Y')}"
         self._reload_entity_history_ui()
 
     def _reload_entity_history_ui(self):
@@ -10237,9 +10280,6 @@ class StockApp(MDApp):
             }]
         self._preserve_rv_scroll_on_append(self.rv_entity_history, formatted, reset=True)
 
-    # --------------------------------------------------------------------------
-    # 7.9 DÉPENSES / CHARGES (CLAVIER NUMÉRIQUE + CATÉGORIES ENRICHIES)
-    # --------------------------------------------------------------------------
     def open_add_expense_dialog(self, edit_data: dict | None = None):
         if getattr(self, 'expense_dialog', None):
             try:
@@ -10264,7 +10304,6 @@ class StockApp(MDApp):
             padding=[0, 0, 0, dp(2)],
         )
 
-        # --- عنوان النافذة ---
         content.add_widget(
             MDLabel(
                 text='Modifier la dépense' if is_edit else 'Nouvelle Dépense',
@@ -10278,7 +10317,6 @@ class StockApp(MDApp):
             )
         )
 
-        # --- بطاقة عرض المبلغ (متصلة بلوحة الأرقام مباشرة) ---
         amt_card = MDCard(
             orientation='vertical',
             size_hint=(1, None),
@@ -10333,7 +10371,6 @@ class StockApp(MDApp):
         amt_card.add_widget(amt_row)
         content.add_widget(amt_card)
 
-        # --- بطاقة اختيار الفئة ---
         cat_icon = MDIcon(
             icon=cat_st['icon'],
             theme_text_color='Custom',
@@ -10411,7 +10448,6 @@ class StockApp(MDApp):
         )
         content.add_widget(cat_card)
 
-        # --- حقل الملاحظة / الوصف ---
         desc_card = MDCard(
             orientation='horizontal',
             size_hint=(1, None),
@@ -10437,7 +10473,6 @@ class StockApp(MDApp):
         desc_card.add_widget(self.exp_desc_field)
         content.add_widget(desc_card)
 
-        # --- لوحة الأرقام المدمجة ---
         def _digit(d: str):
             if getattr(self, 'exp_desc_field', None) and self.exp_desc_field.focus:
                 self.exp_desc_field.focus = False
@@ -10524,7 +10559,6 @@ class StockApp(MDApp):
                 grid.add_widget(key_card)
         content.add_widget(grid)
 
-        # --- زر السجل في الأسفل بعرض كامل فوق زر التسجيل ---
         if not is_edit:
             content.add_widget(
                 self._ui_card_btn(
@@ -10682,6 +10716,9 @@ class StockApp(MDApp):
         elif ftype == 'mois':
             s_d = today.replace(day=1)
             e_d = today
+        elif ftype == 'tout':
+            s_d = datetime.strptime('2000-01-01', '%Y-%m-%d').date()
+            e_d = today
         else:
             active_k = 'auj'
             s_d = e_d = today
@@ -10692,7 +10729,10 @@ class StockApp(MDApp):
         self.exp_start_date = str(s_d)
         self.exp_end_date = str(e_d)
         if getattr(self, 'lbl_exp_period', None):
-            self.lbl_exp_period.text = f"Date : {s_d.strftime('%d/%m/%Y')}" if s_d == e_d else f"Du {s_d.strftime('%d/%m/%Y')} au {e_d.strftime('%d/%m/%Y')}"
+            if active_k == 'tout':
+                self.lbl_exp_period.text = 'Période : Tout le temps'
+            else:
+                self.lbl_exp_period.text = f"Date : {s_d.strftime('%d/%m/%Y')}" if s_d == e_d else f"Du {s_d.strftime('%d/%m/%Y')} au {e_d.strftime('%d/%m/%Y')}"
         self._load_expenses_ui()
 
     def open_expense_filter_menu(self, instance):
@@ -10777,9 +10817,6 @@ class StockApp(MDApp):
             on_confirm=_do_del,
         )
 
-    # --------------------------------------------------------------------------
-    # 7.10 HISTORIQUE GLOBAL, DÉTAILS, MODIFICATION (Y COMPRIS BI) & PDF INTELLIGENT
-    # --------------------------------------------------------------------------
     def show_pending_dialog(self):
         self.current_history_filter = AppConstants.FAM_ALL
         content = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=min(dp(605), Window.height * 0.82), padding=[0, dp(2), 0, 0])
@@ -10885,6 +10922,9 @@ class StockApp(MDApp):
         elif ftype == 'mois':
             self.history_start_date = today.replace(day=1)
             self.history_end_date = today
+        elif ftype == 'tout':
+            self.history_start_date = datetime.strptime('2000-01-01', '%Y-%m-%d').date()
+            self.history_end_date = today
         else:
             active_k = 'auj'
             self.history_start_date = self.history_end_date = today
@@ -10893,7 +10933,9 @@ class StockApp(MDApp):
             self._activate_period_tab(self.hist_period_btns, active_k, cal_lbl)
 
         if getattr(self, 'lbl_hist_period', None):
-            if self.history_start_date == self.history_end_date:
+            if active_k == 'tout':
+                self.lbl_hist_period.text = 'Période : Tout le temps'
+            elif self.history_start_date == self.history_end_date:
                 self.lbl_hist_period.text = f"Date : {self.history_start_date.strftime('%d/%m/%Y')}"
             else:
                 self.lbl_hist_period.text = f"Du {self.history_start_date.strftime('%d/%m/%Y')} au {self.history_end_date.strftime('%d/%m/%Y')}"
@@ -11344,6 +11386,7 @@ class StockApp(MDApp):
                 'old_balance': FinancialEngine.quantize_money(bal_after - this_impact),
                 'transaction_amount': this_impact,
                 'new_balance': bal_after,
+                'current_balance': FinancialEngine.quantize_money(cur_bal),
             }
 
         if is_transfer:
@@ -11376,13 +11419,20 @@ class StockApp(MDApp):
             total_amt = FinancialEngine.to_decimal(tx.get('total_amount', 0))
             abs_amt = abs(total_amt)
             if dt_code == AppConstants.DOC_CLIENT_PAY:
-                fin_title = 'Reçu de Versement' if total_amt >= 0 else 'Crédit Initial'
+                fin_title = 'Reçu de Paiement' if total_amt >= 0 else 'Crédit Initial'
+                mid_col_label = 'VERSEMENT' if total_amt >= 0 else 'CRÉDIT'
                 doc_prefix = 'VER' if total_amt >= 0 else 'CI'
-                recipient_sig = 'Signature Client'
+                default_motif = 'Versement' if total_amt >= 0 else 'Crédit Initial'
             else:
                 fin_title = 'Bon de Règlement' if total_amt >= 0 else 'Dette Initiale'
+                mid_col_label = 'RÈGLEMENT' if total_amt >= 0 else 'DETTE'
                 doc_prefix = 'REG' if total_amt >= 0 else 'DI'
-                recipient_sig = 'Signature Fournisseur'
+                default_motif = 'Règlement' if total_amt >= 0 else 'Dette Initiale'
+
+            try:
+                op_dt_str = datetime.strptime(str(tx['date'])[:19], '%Y-%m-%d %H:%M:%S').strftime('%d-%m-%Y %H:%M:%S')
+            except Exception:
+                op_dt_str = str(tx.get('date', ''))[:19]
 
             doc_num = f'{doc_prefix}-{op_id:05d}'
             pdf.doc_info = {
@@ -11391,16 +11441,19 @@ class StockApp(MDApp):
                 'doc_number': doc_num,
                 'payment_method': tx.get('payment_method', ''),
                 'doc_type': dt_code,
+                'user_name': tx.get('user_name', AppConstants.ADMIN_USERNAME),
+                'mid_col_label': mid_col_label,
             }
-            pdf.amount_in_words = f'{FinancialEngine.number_to_words_fr(abs_amt)} dinars algériens.'
+            words_fr = FinancialEngine.number_to_words_fr(abs_amt)
+            pdf.amount_in_words = f'{words_fr[0].upper()}{words_fr[1:]} DA.' if words_fr else 'Zéro DA.'
             pdf.balance_data = _compute_historical_balance()
             pdf.add_page()
             pdf.draw_financial_receipt(
                 fin_title,
-                str(tx.get('date', ''))[:16],
-                tx.get('note') or fin_title,
+                op_dt_str,
+                tx.get('note') or default_motif,
                 abs_amt,
-                recipient_sig,
+                '',
             )
             doc_file_prefix = fin_title.replace(' ', '_')
         else:
@@ -11721,9 +11774,6 @@ class StockApp(MDApp):
         self._fit_dialog(self.smart_pdf_dialog, top_pad=16, side_pad=14, bottom_pad=14, spacer_top=0)
         self.smart_pdf_dialog.open()
 
-    # --------------------------------------------------------------------------
-    # 7.11 IMPRESSION BLUETOOTH ESC/POS 80 MM (AVEC LOGO MAGASIN)
-    # --------------------------------------------------------------------------
     def open_bluetooth_selector(self, instance):
         if platform != 'android' or BluetoothAdapter is None:
             self.notify('Disponible uniquement sur Android.', 'error')
@@ -12047,9 +12097,6 @@ class StockApp(MDApp):
                 pass
             self.notify("Erreur d'impression Bluetooth.", 'error')
 
-    # --------------------------------------------------------------------------
-    # 7.12 SCANNER CODE-BARRES CAMÉRA (SIMPLE & CONTINU)
-    # --------------------------------------------------------------------------
     def open_barcode_scanner(self, instance):
         self.temp_scanned_cart = []
         self.potential_code = None
@@ -12677,10 +12724,6 @@ class StockApp(MDApp):
         finally:
             self.is_detecting_frame = False
 
-
-
-
-
     def _evaluate_retail_code(self, code: str, format_str: str) -> dict:
         if not code or len(code) < 2 or len(code) > 64:
             return {'valid': False, 'checksum_ok': False, 'is_qr': False, 'is_weak_1d': False}
@@ -12855,9 +12898,6 @@ class StockApp(MDApp):
         if added > 0:
             self.notify(f'{added} article(s) ajouté(s) au panier.', 'success')
 
-    # --------------------------------------------------------------------------
-    # 7.13 PARAMÈTRES, MAGASIN (AVEC LOGO), SÉCURITÉ VENDEUR, EXCEL & SAUVEGARDE ZIP
-    # --------------------------------------------------------------------------
     def open_settings_menu(self, *args):
         if getattr(self, 'settings_menu_dialog', None):
             try:
@@ -12937,7 +12977,6 @@ class StockApp(MDApp):
             row.add_widget(chk)
             parent_card.add_widget(row)
 
-        # 1. Carte Statut de Licence
         status, days_left = self.check_license_validity()
         dev_id = self.get_device_id()
         if status == 'ACTIVATED':
@@ -12988,7 +13027,6 @@ class StockApp(MDApp):
         content.add_widget(lic_card)
 
         if not self.is_seller_mode:
-            # 2. Carte Magasin & Règles
             store_card = _make_section_card()
             _add_card_header(store_card, 'store-cog', 'MAGASIN & RÈGLES')
             store_name = self.db.get_setting('store_name', '') or AppConstants.APP_NAME
@@ -12998,7 +13036,6 @@ class StockApp(MDApp):
             _add_checkbox_row(store_card, 'Avertir si prix vente < prix achat', 'warn_price_below_cost', True)
             content.add_widget(store_card)
 
-            # 3. Carte Données & Sauvegarde
             data_card = _make_section_card()
             _add_card_header(data_card, 'database-cog', 'DONNÉES & SAUVEGARDE')
             _add_action_row(data_card, 'Exporter Produits', 'Direct Excel (.xlsx)', 'file-export', (0.06, 0.58, 0.25, 1), (1, 1, 1, 1), lambda x: self.perform_export())
@@ -13008,7 +13045,6 @@ class StockApp(MDApp):
             _add_action_row(data_card, 'Restaurer', 'Depuis une archive (.zip / .db)', 'backup-restore', (0.85, 0.45, 0.0, 1), (1, 0.97, 0.92, 1), lambda x: [self.settings_menu_dialog.dismiss(), self.show_restore_dialog()])
             content.add_widget(data_card)
 
-            # 4. Carte Imprimante & PDF
             printer_card = _make_section_card()
             _add_card_header(printer_card, 'printer', 'IMPRIMANTE & PDF')
             p_name = self.db.get_setting('printer_name', 'Non configurée') or 'Non configurée'
@@ -13019,7 +13055,6 @@ class StockApp(MDApp):
             _add_checkbox_row(printer_card, 'Afficher le solde sur PDF (BV / BA)', 'show_balance_in_pdf', False)
             content.add_widget(printer_card)
 
-        # 5. Carte Sécurité
         sec_card = _make_section_card()
         _add_card_header(sec_card, 'shield-account', 'SÉCURITÉ')
         mode_lbl = 'Mode Vendeur (Restreint)' if self.is_seller_mode else 'Mode Administrateur (Complet)'
@@ -13044,7 +13079,6 @@ class StockApp(MDApp):
             )
         content.add_widget(sec_card)
 
-        # 6. Carte Mise à jour & Version
         update_card = MDCard(
             orientation='horizontal',
             padding=[dp(12), dp(10)],
@@ -13102,7 +13136,6 @@ class StockApp(MDApp):
         scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
         main_box = MDBoxLayout(orientation='vertical', adaptive_height=True, spacing=dp(10), padding=[0, dp(2), dp(2), dp(6)])
 
-        # --- Section Logo du Magasin ---
         card_logo = self._ui_section_card((0.95, 0.97, 1, 1), (0.82, 0.89, 0.97, 1), 'image-area', 'Logo du Magasin (PDF A4 & 80mm)')
         logo_row = MDBoxLayout(orientation='horizontal', spacing=dp(10), size_hint_y=None, height=dp(58))
         logo_thumb_card = MDCard(size_hint=(None, None), size=(dp(56), dp(56)), radius=[12], elevation=0, md_bg_color=(1, 1, 1, 1), line_color=(0.84, 0.88, 0.94, 1), line_width=1, pos_hint={'center_y': 0.5})
@@ -13771,8 +13804,6 @@ class StockApp(MDApp):
     def _on_seller_mode_checkbox_active(self, instance, val: bool):
         self._apply_seller_mode_switch(bool(val))
 
-
-    # --- Export / Import Excel ---
     def get_unified_path(self, filename: str) -> str:
         if platform == 'android':
             try:
@@ -14483,7 +14514,6 @@ class StockApp(MDApp):
         self._fit_dialog(self.import_diag)
         self.import_diag.open()
 
-
     def _on_android_excel_chosen(self, req_code, res_code, intent):
         from android import activity
         activity.unbind(on_activity_result=self._on_android_excel_chosen)
@@ -14808,7 +14838,6 @@ class StockApp(MDApp):
         )
         self.import_progress_dialog.open()
 
-
     def _update_import_progress_ui(self, done: int, total: int, added: int, skipped: int, item_name: str):
         widgets = getattr(self, '_import_progress_widgets', None)
         if not widgets or not getattr(self, 'import_progress_dialog', None):
@@ -14922,7 +14951,6 @@ class StockApp(MDApp):
             lambda dt: self._show_import_report_dialog(total_rows, added, skipped, errors, elapsed, cancelled),
             0,
         )
-
 
     def _show_import_report_dialog(self, total_rows: int, added: int, skipped: int, errors: list, elapsed_sec: float, cancelled: bool = False):
         self._import_in_progress = False
@@ -15137,7 +15165,6 @@ class StockApp(MDApp):
         self._fit_dialog(self.import_report_dialog, top_pad=16, side_pad=14, bottom_pad=14, spacer_top=0)
         self.import_report_dialog.open()
 
-    # --- Sauvegarde & Restauration ZIP (DB + Images + Logo) ---
     def get_backup_directory(self) -> str:
         try:
             bdir = os.path.join(self.get_unified_path(''), 'MagPro_Backups')
@@ -16361,9 +16388,6 @@ class StockApp(MDApp):
         except Exception as exc:
             Clock.schedule_once(lambda dt, e=exc: self.notify(f'Erreur lecture fichier : {e}', 'error'), 0)
 
-    # --------------------------------------------------------------------------
-    # 7.14 NAVIGATION
-    # --------------------------------------------------------------------------
     def go_back(self):
         try:
             Window.release_all_keyboards()
@@ -16383,10 +16407,9 @@ class StockApp(MDApp):
         except Exception:
             self.sm.current = 'dashboard'
 
+# ===================== 8. RAPPORT D'ERREURS GLOBAL & POINT D'ENTRÉE =========================
 
-# ==============================================================================
-# 8. RAPPORT D'ERREURS GLOBAL & POINT D'ENTRÉE
-# ==============================================================================
+
 def send_error_to_telegram(error_traceback, error_type='Erreur Système'):
     def _send_worker():
         BOT_TOKEN = "GITHUB_SECRET_TELEGRAM_BOT_TOKEN"
