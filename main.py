@@ -1125,7 +1125,7 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    def get_products(self, limit: int = 50, offset: int = 0, search_query: str = '', family_filter: str = AppConstants.FAM_ALL, include_default: bool = False) -> list:
+    def get_products(self, limit: int = 50, offset: int = 0, search_query: str = '', family_filter: str = AppConstants.FAM_ALL, include_default: bool = False, exclude_ids=None) -> list:
         conn = self.get_connection()
         try:
             conditions = []
@@ -1133,6 +1133,12 @@ class DatabaseManager:
             if not include_default:
                 conditions.append('id <> ?')
                 params.append(AppConstants.DEFAULT_PRODUCT_ID)
+            if exclude_ids:
+                clean_ex = [int(x) for x in exclude_ids if not AppConstants.is_default_product(x)]
+                if clean_ex:
+                    placeholders = ','.join('?' for _ in clean_ex)
+                    conditions.append(f'id NOT IN ({placeholders})')
+                    params.extend(clean_ex)
             if search_query:
                 q = str(search_query).strip()
                 if q.lower() == 'promo':
@@ -6562,6 +6568,11 @@ class StockApp(MDApp):
                 doc_type in (AppConstants.DOC_BV, AppConstants.DOC_FC, AppConstants.DOC_FP, AppConstants.DOC_DP, AppConstants.DOC_RC, AppConstants.DOC_BS)
             )
             include_def = allow_virtual and self.current_page_offset == 0 and not q and fam == AppConstants.FAM_ALL
+            cart_exclude_ids = (
+                {int(it['id']) for it in self.cart if not AppConstants.is_default_product(it)}
+                if self.current_mode != 'manage_products'
+                else set()
+            )
 
             rows = self.db.get_products(
                 limit=self.batch_size,
@@ -6569,6 +6580,7 @@ class StockApp(MDApp):
                 search_query=q,
                 family_filter=fam,
                 include_default=include_def,
+                exclude_ids=cart_exclude_ids,
             )
             if seq != getattr(self, '_prod_fetch_seq', 0):
                 return
@@ -6736,6 +6748,15 @@ class StockApp(MDApp):
                 self.current_page_offset = db_count
             else:
                 self.current_page_offset += db_count
+                existing_ids = {
+                    int(it['raw_data']['id'])
+                    for it in self.rv_products.data
+                    if it.get('raw_data') and it['raw_data'].get('id') is not None
+                }
+                new_data = [
+                    it for it in new_data
+                    if not it.get('raw_data') or int(it['raw_data']['id']) not in existing_ids
+                ]
             self._preserve_rv_scroll_on_append(self.rv_products, new_data, reset)
         self.is_loading_more = False
 
@@ -7948,6 +7969,23 @@ class StockApp(MDApp):
                     'discount_type': 'fixed',
                 })
 
+        if not AppConstants.is_default_product(product) and getattr(self, 'rv_products', None) and self.current_mode != 'manage_products':
+            pid_target = int(product['id'])
+            before_len = len(self.rv_products.data)
+            filtered = [
+                it for it in self.rv_products.data
+                if not it.get('raw_data') or int(it['raw_data']['id']) != pid_target
+            ]
+            removed_cnt = before_len - len(filtered)
+            if removed_cnt > 0:
+                self.current_page_offset = max(0, self.current_page_offset - removed_cnt)
+                self.rv_products.data = filtered
+                self.rv_products.refresh_from_data()
+                if len(filtered) * dp(104) <= self.rv_products.height:
+                    self.rv_products.scroll_y = 1.0
+                if len(filtered) < 15 and self.products_has_more and not self.is_loading_more:
+                    self.load_more_products(reset=False)
+
         if self.dialog:
             self.dialog.dismiss()
         self.update_cart_button()
@@ -7978,8 +8016,12 @@ class StockApp(MDApp):
             return
         if item in self.cart:
             self.cart.remove(item)
+            self._products_dirty = True
         self.refresh_cart_screen_items()
         self.update_cart_button()
+        if getattr(self, 'sm', None) and self.sm.current == 'products':
+            self._products_dirty = False
+            self.load_more_products(reset=True)
 
     def recalculate_cart_prices(self):
         if not self.cart or not self.selected_entity:
@@ -8211,6 +8253,9 @@ class StockApp(MDApp):
             return
         self.sm.transition.direction = 'right'
         self.sm.current = 'products'
+        if getattr(self, '_products_dirty', False):
+            self._products_dirty = False
+            self.load_more_products(reset=True)
 
     def handle_entity_button_click(self, instance):
         if self.editing_doc_type == AppConstants.DOC_BI:
@@ -9211,9 +9256,17 @@ class StockApp(MDApp):
                 })
 
             self.notify('Opération enregistrée avec succès.', 'success')
-            if self.db.get_bool_setting('printer_auto', True) and self.db.get_setting('printer_mac', '') and doc_type != AppConstants.DOC_BI:
+            if (
+                self.db.get_bool_setting('printer_auto', True)
+                and self.db.get_setting('printer_mac', '')
+                and doc_type != AppConstants.DOC_BI
+                and doc_type not in AppConstants.INVOICE_TAX_DOC_TYPES
+            ):
                 details = self.db.get_operation_details(saved_id, is_transfer=(doc_type == AppConstants.DOC_TR))
                 if details:
+                    if getattr(self, '_print_lock', None) is None:
+                        self._print_lock = threading.Lock()
+                    self._print_cooldown_until = time.monotonic() + 4.0
                     threading.Thread(target=self.print_ticket_bluetooth, args=(details,), daemon=True).start()
 
             self.is_transaction_in_progress = False
@@ -10094,6 +10147,9 @@ class StockApp(MDApp):
             if self.db.get_bool_setting('printer_auto', True) and self.db.get_setting('printer_mac', ''):
                 det = self.db.get_operation_details(saved_id, is_transfer=False)
                 if det:
+                    if getattr(self, '_print_lock', None) is None:
+                        self._print_lock = threading.Lock()
+                    self._print_cooldown_until = time.monotonic() + 4.0
                     threading.Thread(target=self.print_ticket_bluetooth, args=(det,), daemon=True).start()
             self.temp_note = ''
             self.editing_tx_id = None
@@ -11173,17 +11229,54 @@ class StockApp(MDApp):
         actions = MDBoxLayout(orientation='vertical', spacing=dp(8), size_hint=(1, None), adaptive_height=True, padding=[0, dp(4), 0, 0])
         export_row = MDBoxLayout(orientation='horizontal', spacing=dp(8), size_hint=(1, None), height=dp(44))
         if dt_code not in AppConstants.INVOICE_TAX_DOC_TYPES:
-            export_row.add_widget(
-                self._ui_card_btn(
-                    'IMP 80mm',
-                    (0.08, 0.45, 0.82, 1),
-                    icon='printer',
-                    height=44,
-                    radius=10,
-                    font_size='13.5sp',
-                    on_release=lambda x: threading.Thread(target=self.print_ticket_bluetooth, args=(details,), daemon=True).start(),
-                )
+            btn_imp = self._ui_card_btn(
+                'IMP 80mm',
+                (0.08, 0.45, 0.82, 1),
+                icon='printer',
+                height=44,
+                radius=10,
+                font_size='13.5sp',
             )
+
+            def _set_print_btn_frozen(frozen: bool):
+                if frozen:
+                    btn_imp.disabled = True
+                    btn_imp.md_bg_color = (0.58, 0.64, 0.72, 1)
+                    if getattr(btn_imp, '_lbl', None):
+                        btn_imp._lbl.text = 'IMPRESSION...'
+                    if getattr(btn_imp, '_ico', None):
+                        btn_imp._ico.icon = 'timer-sand'
+                else:
+                    rem = getattr(self, '_print_cooldown_until', 0.0) - time.monotonic()
+                    if getattr(self, '_is_printing_bt', False) or rem > 0:
+                        if btn_imp.parent:
+                            Clock.schedule_once(lambda dt: _set_print_btn_frozen(False), max(0.4, rem))
+                        return
+                    btn_imp.disabled = False
+                    btn_imp.md_bg_color = (0.08, 0.45, 0.82, 1)
+                    if getattr(btn_imp, '_lbl', None):
+                        btn_imp._lbl.text = 'IMP 80mm'
+                    if getattr(btn_imp, '_ico', None):
+                        btn_imp._ico.icon = 'printer'
+
+            def _on_print_tap(inst):
+                now_m = time.monotonic()
+                if btn_imp.disabled or getattr(self, '_is_printing_bt', False) or now_m < getattr(self, '_print_cooldown_until', 0.0):
+                    return
+                self._print_cooldown_until = now_m + 4.0
+                _set_print_btn_frozen(True)
+                Clock.schedule_once(lambda dt: _set_print_btn_frozen(False), 4.0)
+                if getattr(self, '_print_lock', None) is None:
+                    self._print_lock = threading.Lock()
+                threading.Thread(target=self.print_ticket_bluetooth, args=(details,), daemon=True).start()
+
+            btn_imp.bind(on_release=_on_print_tap)
+            rem_cd = getattr(self, '_print_cooldown_until', 0.0) - time.monotonic()
+            if getattr(self, '_is_printing_bt', False) or rem_cd > 0:
+                _set_print_btn_frozen(True)
+                Clock.schedule_once(lambda dt: _set_print_btn_frozen(False), max(0.4, rem_cd))
+
+            export_row.add_widget(btn_imp)
         export_row.add_widget(
             self._ui_card_btn(
                 'PDF A4',
@@ -11293,6 +11386,7 @@ class StockApp(MDApp):
             }
             for it in items
         ]
+        self._products_dirty = True
         self.update_cart_button()
         self.open_cart_screen()
 
@@ -12012,7 +12106,7 @@ class StockApp(MDApp):
             y += 20
             draw.line([(margin + 100, y), (paper_w - margin - 100, y)], fill=(0, 0, 0), width=1)
             y = _line('Merci de votre fidélité !', y + 15, f_med, 'center')
-            return img.crop((0, 0, paper_w, y + 120))
+            return img.crop((0, 0, paper_w, y + 16))
 
         for it in items:
             for ln in self.get_wrapped_text(it['product_name'], f_med, paper_w - 2 * margin):
@@ -12053,49 +12147,67 @@ class StockApp(MDApp):
         y += 25
         draw.line([(margin + 100, y), (paper_w - margin - 100, y)], fill=(0, 0, 0), width=1)
         y = _line('Merci de votre fidélité !', y + 15, f_med, 'center')
-        return img.crop((0, 0, paper_w, y + 120))
+        return img.crop((0, 0, paper_w, y + 16))
 
     def print_ticket_bluetooth(self, details: dict):
         if platform != 'android' or BluetoothAdapter is None:
+            return
+        tx = (details or {}).get('transaction') or {}
+        if tx.get('doc_type') in AppConstants.INVOICE_TAX_DOC_TYPES:
             return
         mac = str(self.db.get_setting('printer_mac', '') or '').strip()
         if not mac:
             self.notify('Imprimante Bluetooth non configurée.', 'error')
             return
-        sock = None
-        try:
-            adapter = BluetoothAdapter.getDefaultAdapter()
-            if not adapter or not adapter.isEnabled():
-                self.notify('Bluetooth désactivé.', 'error')
-                return
-            dev = adapter.getRemoteDevice(mac)
-            uuid = UUID.fromString('00001101-0000-1000-8000-00805F9B34FB')
-            chunks = self.get_image_raster_data(self.create_receipt_image(details))
-            sock = dev.createRfcommSocketToServiceRecord(uuid)
-            sock.connect()
-            time.sleep(0.3)
-            out = sock.getOutputStream()
-            out.write(b'\x1b@')
-            out.flush()
-            time.sleep(0.1)
-            for c in chunks:
-                out.write(c)
+        lock = getattr(self, '_print_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._print_lock = lock
+
+        with lock:
+            self._is_printing_bt = True
+            sock = None
+            out = None
+            try:
+                adapter = BluetoothAdapter.getDefaultAdapter()
+                if not adapter or not adapter.isEnabled():
+                    self.notify('Bluetooth désactivé.', 'error')
+                    return
+                dev = adapter.getRemoteDevice(mac)
+                uuid = UUID.fromString('00001101-0000-1000-8000-00805F9B34FB')
+                chunks = self.get_image_raster_data(self.create_receipt_image(details))
+                sock = dev.createRfcommSocketToServiceRecord(uuid)
+                sock.connect()
+                time.sleep(0.3)
+                out = sock.getOutputStream()
+                out.write(b'\x1b@')
                 out.flush()
                 time.sleep(0.15)
-            out.write(b'\n\n\n\n\n')
-            out.flush()
-            time.sleep(0.2)
-            out.write(b'\x1dV\x00')
-            out.flush()
-            time.sleep(0.5)
-            sock.close()
-        except Exception:
-            try:
-                if sock:
-                    sock.close()
+                for c in chunks:
+                    out.write(c)
+                    out.flush()
+                    time.sleep(0.15)
+                out.write(b'\n\n')
+                out.flush()
+                time.sleep(0.25)
+                out.write(b'\x1dV\x00')
+                out.flush()
+                time.sleep(0.4)
             except Exception:
-                pass
-            self.notify("Erreur d'impression Bluetooth.", 'error')
+                self.notify("Erreur d'impression Bluetooth.", 'error')
+            finally:
+                if out is not None:
+                    try:
+                        out.close()
+                    except Exception:
+                        pass
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                time.sleep(0.35)
+                self._is_printing_bt = False
 
     def open_barcode_scanner(self, instance):
         self.temp_scanned_cart = []
@@ -12874,6 +12986,7 @@ class StockApp(MDApp):
         self.close_barcode_scanner()
         doc_type = AppConstants.get_doc_type_for_mode(self.current_mode)
         added = 0
+        added_pids = set()
         for prod in items:
             price, _, _ = self._resolve_product_unit_price(prod, doc_type)
             ok_stk, _ = self._check_stock_availability(prod, Decimal('1'))
@@ -12893,7 +13006,26 @@ class StockApp(MDApp):
                     'discount_amount': 0.0,
                     'discount_type': 'fixed',
                 })
+            if not AppConstants.is_default_product(prod):
+                added_pids.add(int(prod['id']))
             added += 1
+
+        if added_pids and getattr(self, 'rv_products', None) and self.current_mode != 'manage_products':
+            before_len = len(self.rv_products.data)
+            filtered = [
+                it for it in self.rv_products.data
+                if not it.get('raw_data') or int(it['raw_data']['id']) not in added_pids
+            ]
+            removed_cnt = before_len - len(filtered)
+            if removed_cnt > 0:
+                self.current_page_offset = max(0, self.current_page_offset - removed_cnt)
+                self.rv_products.data = filtered
+                self.rv_products.refresh_from_data()
+                if len(filtered) * dp(104) <= self.rv_products.height:
+                    self.rv_products.scroll_y = 1.0
+                if len(filtered) < 15 and self.products_has_more and not self.is_loading_more:
+                    self.load_more_products(reset=False)
+
         self.update_cart_button()
         if added > 0:
             self.notify(f'{added} article(s) ajouté(s) au panier.', 'success')
