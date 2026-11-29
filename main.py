@@ -12171,7 +12171,7 @@ class StockApp(MDApp):
             y += 20
             draw.line([(margin + 100, y), (paper_w - margin - 100, y)], fill=(0, 0, 0), width=1)
             y = _line('Merci de votre fidélité !', y + 15, f_med, 'center')
-            return img.crop((0, 0, paper_w, y + 40))
+            return img.crop((0, 0, paper_w, y + 25))
 
         for it in items:
             for ln in self.get_wrapped_text(it['product_name'], f_med, paper_w - 2 * margin):
@@ -12212,7 +12212,7 @@ class StockApp(MDApp):
         y += 25
         draw.line([(margin + 100, y), (paper_w - margin - 100, y)], fill=(0, 0, 0), width=1)
         y = _line('Merci de votre fidélité !', y + 15, f_med, 'center')
-        return img.crop((0, 0, paper_w, y + 35))
+        return img.crop((0, 0, paper_w, y + 25))
 
     def _show_printer_error_dialog(self, title: str, message: str, icon: str = 'printer-off-outline', offer_select: bool = False):
         if threading.current_thread() is not threading.main_thread():
@@ -13042,11 +13042,13 @@ class StockApp(MDApp):
             raw_data = getattr(b, 'data', None)
             if not raw_data:
                 continue
+            fmt_str = str(getattr(b, 'type', '') or '').lower()
+            is_qr = 'qr' in fmt_str
             rect = getattr(b, 'rect', None)
             if rect and rect.width > 0 and rect.height > 0:
                 if rect.width < 20 or rect.height < 10:
                     continue
-                if is_roi and surf_w > 0 and surf_h > 0:
+                if is_roi and not is_qr and surf_w > 0 and surf_h > 0:
                     if rect.left < 4 or rect.top < 4 or (rect.left + rect.width) > (surf_w - 4) or (rect.top + rect.height) > (surf_h - 4):
                         continue
                 bx = rect.left + rect.width / 2.0
@@ -13076,6 +13078,34 @@ class StockApp(MDApp):
             symbols = self._get_retail_zbar_symbols()
             bcs = zbar_decode(target_img, symbols=symbols) if symbols else zbar_decode(target_img)
             picked = self._pick_best_detected_code(bcs, is_roi, target_img.size[0], target_img.size[1])
+            if not picked and session_id == getattr(self, '_scanner_session_id', 0):
+                try:
+                    from pyzbar.pyzbar import ZBarSymbol
+                    qr_syms = [ZBarSymbol.QRCODE] if hasattr(ZBarSymbol, 'QRCODE') else symbols
+                except Exception:
+                    qr_syms = symbols
+                flipped_img = target_img.transpose(Image.FLIP_LEFT_RIGHT)
+                qr_candidates = [flipped_img]
+                try:
+                    from PIL import ImageOps
+                    tick = getattr(self, '_frame_scan_tick', 0)
+                    if tick % 2 == 0:
+                        qr_candidates.append(ImageOps.autocontrast(target_img, cutoff=2))
+                    else:
+                        qr_candidates.append(ImageOps.autocontrast(flipped_img, cutoff=2))
+                    if tick % 4 == 2:
+                        qr_candidates.append(ImageOps.invert(target_img))
+                    elif tick % 4 == 3:
+                        qr_candidates.append(ImageOps.invert(flipped_img))
+                except Exception:
+                    pass
+                for cand in qr_candidates:
+                    if session_id != getattr(self, '_scanner_session_id', 0):
+                        return
+                    qr_bcs = zbar_decode(cand, symbols=qr_syms) if qr_syms else zbar_decode(cand)
+                    picked = self._pick_best_detected_code(qr_bcs, False, cand.size[0], cand.size[1])
+                    if picked:
+                        break
             if picked and session_id == getattr(self, '_scanner_session_id', 0):
                 code_str, fmt_str = picked
                 Clock.schedule_once(lambda dt, c=code_str, f=fmt_str, sid=session_id: self._on_barcode_detected(c, f, sid), 0)
@@ -13085,11 +13115,13 @@ class StockApp(MDApp):
             self.is_detecting_frame = False
 
     def _evaluate_retail_code(self, code: str, format_str: str) -> dict:
-        if not code or len(code) < 2 or len(code) > 64:
+        if not code:
             return {'valid': False, 'checksum_ok': False, 'is_qr': False, 'is_weak_1d': False}
         fmt = str(format_str or '').lower()
         if 'qr' in fmt:
-            return {'valid': True, 'checksum_ok': True, 'is_qr': True, 'is_weak_1d': False}
+            return {'valid': 1 <= len(code) <= 1024, 'checksum_ok': True, 'is_qr': True, 'is_weak_1d': False}
+        if len(code) < 2 or len(code) > 64:
+            return {'valid': False, 'checksum_ok': False, 'is_qr': False, 'is_weak_1d': False}
         if fmt in ('upce', 'upc_e', 'upc-e'):
             return {'valid': code.isdigit() and len(code) in (6, 8), 'checksum_ok': False, 'is_qr': False, 'is_weak_1d': False}
 
