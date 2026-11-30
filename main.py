@@ -3480,72 +3480,367 @@ class NoMenuTextField(MDTextField):
 
 
 class SmartTextField(MDTextField):
+    _HARAKAT_RE = re.compile('[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]')
 
     def __init__(self, **kwargs):
-        self._raw_text = ''
+        kwargs['keyboard_suggestions'] = False
+        kwargs.setdefault('font_name', 'ArabicFont')
+        kwargs.setdefault('font_name_hint_text', 'ArabicFont')
+        self._raw_text = str(kwargs.get('text', '') or '')
+        self._logical_cursor = len(self._raw_text)
+        self._expected_visual_col = None
+        self._updating_display = False
+        self._cursor_ev = None
         self.base_direction = 'ltr'
         self.halign = 'left'
         super().__init__(**kwargs)
         self.font_name = 'ArabicFont'
         self.font_name_hint_text = 'ArabicFont'
-        self.keyboard_suggestions = False
-        if self.text:
-            self._raw_text = self.text
+        if self._raw_text and not self.password:
             self._update_display()
+        elif self.password:
+            self._expected_visual_col = len(self._raw_text)
+        Clock.schedule_once(self._sync_hint_position, 0)
 
-    def _apply_input_filter(self, substring: str, from_undo: bool = False) -> str:
+    def _apply_input_filter(self, substring: str, from_undo: bool = False, base_text: str = None, insert_pos: int = None) -> str:
         flt = getattr(self, 'input_filter', None)
         if not flt or not substring:
             return substring
         if callable(flt):
             return flt(substring, from_undo)
+        cur_text = self._raw_text if base_text is None else base_text
+        pos = len(cur_text) if insert_pos is None else insert_pos
         if flt == 'int':
-            allowed = '0123456789' if self._raw_text else '-0123456789'
-            return ''.join(ch for ch in substring if ch in allowed)
+            out = []
+            has_minus = '-' in cur_text
+            for idx, ch in enumerate(substring):
+                if ch in '0123456789':
+                    out.append(ch)
+                elif ch == '-' and pos == 0 and not has_minus and idx == 0 and not out:
+                    out.append(ch)
+                    has_minus = True
+            return ''.join(out)
         if flt == 'float':
             out = []
-            has_dot = '.' in self._raw_text
+            has_dot = '.' in cur_text
+            has_minus = '-' in cur_text
             for idx, ch in enumerate(substring):
                 if ch in '0123456789':
                     out.append(ch)
                 elif ch == '.' and not has_dot:
                     out.append(ch)
                     has_dot = True
-                elif ch == '-' and not self._raw_text and idx == 0 and not out:
+                elif ch == '-' and pos == 0 and not has_minus and idx == 0 and not out:
                     out.append(ch)
+                    has_minus = True
             return ''.join(out)
         return substring
 
+    @classmethod
+    def _clean_raw_map(cls, raw: str) -> tuple:
+        if not cls._HARAKAT_RE.search(raw):
+            return raw, None
+        clean_chars = []
+        clean_to_raw = []
+        for idx, ch in enumerate(raw):
+            if _INPUT_RESHAPER.reshape(ch):
+                clean_chars.append(ch)
+                clean_to_raw.append(idx)
+        clean_to_raw.append(len(raw))
+        return ''.join(clean_chars), clean_to_raw
+
+    @staticmethod
+    def _build_bidi_segments(clean_raw: str) -> tuple:
+        n = len(clean_raw)
+        if n == 0:
+            return False, []
+        base_rtl = False
+        for ch in clean_raw:
+            if ('\u0590' <= ch <= '\u08ff') or ('\ufb50' <= ch <= '\ufeff'):
+                base_rtl = True
+                break
+            if ('A' <= ch <= 'Z') or ('a' <= ch <= 'z'):
+                base_rtl = False
+                break
+
+        classes = []
+        for ch in clean_raw:
+            if ('A' <= ch <= 'Z') or ('a' <= ch <= 'z'):
+                classes.append('L')
+            elif '0' <= ch <= '9':
+                classes.append('EN')
+            elif ('\u0590' <= ch <= '\u08ff') or ('\ufb50' <= ch <= '\ufeff'):
+                classes.append('R')
+            else:
+                classes.append('N')
+
+        for i in range(n):
+            if classes[i] == 'N':
+                prev_c = classes[i - 1] if i > 0 else None
+                next_c = classes[i + 1] if i + 1 < n else None
+                if prev_c == 'L' and next_c == 'L':
+                    classes[i] = 'L'
+                elif clean_raw[i] in '.,/-:' and prev_c == 'EN' and next_c == 'EN':
+                    classes[i] = 'EN'
+
+        segments = []
+        i = 0
+        while i < n:
+            if classes[i] == 'L':
+                j = i + 1
+                while j < n and classes[j] == 'L':
+                    j += 1
+                segments.append(('LTR', i, j))
+                i = j
+            elif classes[i] == 'EN':
+                j = i + 1
+                while j < n and classes[j] == 'EN':
+                    j += 1
+                segments.append(('LTR', i, j))
+                i = j
+            else:
+                j = i + 1
+                while j < n and classes[j] in ('R', 'N'):
+                    j += 1
+                segments.append(('RTL', i, j))
+                i = j
+
+        ordered = list(reversed(segments)) if base_rtl else segments
+        placed = []
+        cur_v = 0
+        for kind, s, e in ordered:
+            seg_len = e - s
+            placed.append((kind, s, e, cur_v, cur_v + seg_len))
+            cur_v += seg_len
+        return base_rtl, placed
+
+    @classmethod
+    def _visual_to_logical(cls, v_idx: int, raw: str, visual_text: str) -> int:
+        if not raw:
+            return 0
+        v_idx = max(0, min(len(visual_text), int(v_idx)))
+        if not _AR_RAW_RE.search(raw):
+            return max(0, min(len(raw), v_idx))
+
+        v_clean = sum(1 for ch in visual_text[:v_idx] if ch != _AR_ANTI_LIGATURE)
+        clean_raw, clean_to_raw = cls._clean_raw_map(raw)
+        n = len(clean_raw)
+        if n == 0:
+            return 0
+        v_clean = max(0, min(n, v_clean))
+
+        _, placed = cls._build_bidi_segments(clean_raw)
+        l_clean = n
+        for kind, s, e, vs, ve in placed:
+            if vs <= v_clean <= ve:
+                if kind == 'LTR':
+                    if v_clean == vs and vs > 0:
+                        continue
+                    l_clean = s + (v_clean - vs)
+                else:
+                    l_clean = e - (v_clean - vs)
+                break
+
+        l_clean = max(0, min(n, l_clean))
+        return clean_to_raw[l_clean] if clean_to_raw is not None else l_clean
+
+    @classmethod
+    def _logical_to_visual(cls, l_idx: int, raw: str, visual_text: str) -> int:
+        if not raw or not visual_text:
+            return 0
+        l_idx = max(0, min(len(raw), int(l_idx)))
+        if not _AR_RAW_RE.search(raw):
+            return max(0, min(len(visual_text), l_idx))
+
+        clean_raw, clean_to_raw = cls._clean_raw_map(raw)
+        n = len(clean_raw)
+        if n == 0:
+            return 0
+        if clean_to_raw is not None:
+            l_clean = 0
+            for ci, r_pos in enumerate(clean_to_raw):
+                if r_pos <= l_idx:
+                    l_clean = ci
+                else:
+                    break
+            l_clean = min(n, l_clean)
+        else:
+            l_clean = l_idx
+
+        _, placed = cls._build_bidi_segments(clean_raw)
+        v_clean = 0
+        if l_clean == 0:
+            for kind, s, e, vs, ve in placed:
+                if s == 0:
+                    v_clean = ve if kind == 'RTL' else vs
+                    break
+        else:
+            target_c = l_clean - 1
+            for kind, s, e, vs, ve in placed:
+                if s <= target_c < e:
+                    v_clean = (vs + (l_clean - s)) if kind == 'LTR' else (vs + (e - l_clean))
+                    break
+
+        if _AR_ANTI_LIGATURE not in visual_text:
+            return max(0, min(len(visual_text), v_clean))
+
+        count = 0
+        for idx, ch in enumerate(visual_text):
+            if count >= v_clean:
+                return idx
+            if ch != _AR_ANTI_LIGATURE:
+                count += 1
+        return len(visual_text)
+
+    def _sync_logical_cursor_from_widget(self):
+        if self._cursor_ev is not None:
+            return
+        cur_v = self.cursor_index()
+        if self._expected_visual_col is not None and cur_v == self._expected_visual_col:
+            return
+        if self._expected_visual_col is None and not self.focus:
+            return
+        self._logical_cursor = self._visual_to_logical(cur_v, self._raw_text, self.text or '')
+
+    def _get_logical_selection_range(self):
+        if not getattr(self, 'selection_text', ''):
+            return None
+        s_from = self.selection_from
+        s_to = self.selection_to
+        if s_from == s_to:
+            return None
+        v_a = min(s_from, s_to)
+        v_b = max(s_from, s_to)
+        if v_a == 0 and v_b >= len(self.text):
+            return 0, len(self._raw_text)
+        l_a = self._visual_to_logical(v_a, self._raw_text, self.text or '')
+        l_b = self._visual_to_logical(v_b, self._raw_text, self.text or '')
+        return min(l_a, l_b), max(l_a, l_b)
+
     def set_raw_value(self, value: str):
         raw = str(value or '')
-        if getattr(self, 'input_filter', None):
-            prev = self._raw_text
-            self._raw_text = ''
-            raw = self._apply_input_filter(raw, False)
-            self._raw_text = prev
+        if not self.password and getattr(self, 'input_filter', None):
+            raw = self._apply_input_filter(raw, False, base_text='', insert_pos=0)
         self._raw_text = raw
-        self._update_display()
+        self._logical_cursor = len(self._raw_text)
+        if self.password:
+            self._updating_display = True
+            try:
+                self.text = self._raw_text
+                self._expected_visual_col = len(self.text)
+            finally:
+                self._updating_display = False
+            Clock.schedule_once(self._sync_hint_position, 0)
+        else:
+            self._update_display()
 
     def insert_text(self, substring, from_undo=False):
-        filtered = self._apply_input_filter(substring, from_undo)
-        if not filtered:
+        if self.password:
+            super().insert_text(substring, from_undo=from_undo)
+            self._raw_text = self.text or ''
+            self._logical_cursor = self.cursor_index()
+            self._expected_visual_col = self._logical_cursor
             return
-        self._raw_text += filtered
+        if not substring:
+            return
+        sel = self._get_logical_selection_range()
+        if sel is not None:
+            lo, hi = sel
+            base = self._raw_text[:lo] + self._raw_text[hi:]
+            pos = lo
+            self.cancel_selection()
+        else:
+            self._sync_logical_cursor_from_widget()
+            pos = max(0, min(len(self._raw_text), self._logical_cursor))
+            base = self._raw_text
+
+        filtered = self._apply_input_filter(substring, from_undo, base_text=base, insert_pos=pos)
+        if not filtered:
+            if sel is not None:
+                self._raw_text = base
+                self._logical_cursor = pos
+                self._update_display()
+            return
+        self._raw_text = base[:pos] + filtered + base[pos:]
+        self._logical_cursor = pos + len(filtered)
         self._update_display()
 
     def do_backspace(self, from_undo=False, mode='bkspc'):
+        if self.password:
+            super().do_backspace(from_undo=from_undo, mode=mode)
+            self._raw_text = self.text or ''
+            self._logical_cursor = self.cursor_index()
+            self._expected_visual_col = self._logical_cursor
+            return
         if not self._raw_text:
             return
-        self._raw_text = self._raw_text[:-1]
+        sel = self._get_logical_selection_range()
+        if sel is not None:
+            lo, hi = sel
+            self.cancel_selection()
+            self._raw_text = self._raw_text[:lo] + self._raw_text[hi:]
+            self._logical_cursor = lo
+            self._update_display()
+            return
+
+        self._sync_logical_cursor_from_widget()
+        pos = max(0, min(len(self._raw_text), self._logical_cursor))
+        if mode == 'del':
+            if pos >= len(self._raw_text):
+                return
+            self._raw_text = self._raw_text[:pos] + self._raw_text[pos + 1:]
+            self._logical_cursor = pos
+        else:
+            if pos <= 0:
+                return
+            self._raw_text = self._raw_text[:pos - 1] + self._raw_text[pos:]
+            self._logical_cursor = pos - 1
         self._update_display()
 
     def _update_display(self):
-        self.text = ar_visual(self._raw_text, _INPUT_RESHAPER) if self._raw_text else ''
-        self._update_alignment(self._raw_text)
-        Clock.schedule_once(self._set_cursor_to_end, 0)
+        self._updating_display = True
+        try:
+            self.text = ar_visual(self._raw_text, _INPUT_RESHAPER) if self._raw_text else ''
+            self._update_alignment(self._raw_text)
+        finally:
+            self._updating_display = False
+        target_v = self._logical_to_visual(self._logical_cursor, self._raw_text, self.text)
+        self._expected_visual_col = target_v
+        if self._cursor_ev:
+            self._cursor_ev.cancel()
+        self._cursor_ev = Clock.schedule_once(lambda dt, tv=target_v: self._apply_visual_cursor(tv), 0)
+        Clock.schedule_once(self._sync_hint_position, 0)
+
+    def _apply_visual_cursor(self, target_v: int):
+        self._cursor_ev = None
+        safe_v = max(0, min(len(self.text), int(target_v)))
+        self._expected_visual_col = safe_v
+        self.cursor = self.get_cursor_from_index(safe_v)
+
+    def _sync_hint_position(self, dt=0):
+        if self.text and not self.focus:
+            parent_on_text = getattr(super(), 'on_text', None)
+            if callable(parent_on_text):
+                parent_on_text(self, self.text)
+            set_text_fn = getattr(self, 'set_text', None)
+            if callable(set_text_fn):
+                set_text_fn(self, self.text)
+            set_labels_fn = getattr(self, 'set_objects_labels', None)
+            if callable(set_labels_fn):
+                set_labels_fn()
+
+    def on_size(self, *args):
+        parent_on_size = getattr(super(), 'on_size', None)
+        if callable(parent_on_size):
+            parent_on_size(*args)
+        if self.text:
+            Clock.schedule_once(self._sync_hint_position, 0)
 
     def _set_cursor_to_end(self, dt):
-        self.cursor = (len(self.text), 0)
+        self._cursor_ev = None
+        target_v = self._logical_to_visual(len(self._raw_text), self._raw_text, self.text)
+        self._expected_visual_col = target_v
+        self.cursor = self.get_cursor_from_index(target_v)
 
     def _update_alignment(self, text: str):
         if not text:
@@ -3556,14 +3851,40 @@ class SmartTextField(MDTextField):
         self.halign = 'right' if has_arabic else 'left'
         self.base_direction = 'rtl' if has_arabic else 'ltr'
 
+    def on_password(self, instance, value):
+        parent_on_pw = getattr(super(), 'on_password', None)
+        if callable(parent_on_pw):
+            parent_on_pw(instance, value)
+        if not value:
+            self._raw_text = self.text or ''
+            self._logical_cursor = self.cursor_index()
+            self._expected_visual_col = self._logical_cursor
+
     def get_value(self) -> str:
+        if self.password:
+            return self.text or self._raw_text
         if not self._raw_text and self.text:
             return self.text
         return self._raw_text
 
+    def clear(self):
+        self.set_raw_value('')
+
     def on_text(self, instance, value):
+        parent_on_text = getattr(super(), 'on_text', None)
+        if callable(parent_on_text):
+            parent_on_text(instance, value)
+        if self._updating_display:
+            return
+        if self.password:
+            self._raw_text = value or ''
+            self._logical_cursor = len(self._raw_text)
+            return
         if value == '' and self._raw_text != '':
             self._raw_text = ''
+            self._logical_cursor = 0
+            self._expected_visual_col = 0
+            self._update_alignment('')
 
 
 class LeftButtonsContainer(ILeftBody, MDBoxLayout):
@@ -4486,9 +4807,50 @@ class StockApp(MDApp):
     def _preserve_rv_scroll_on_append(self, rv, new_data: list, reset: bool):
         if not rv:
             return
-
         rv._scroll_gen = getattr(rv, '_scroll_gen', 0) + 1
         gen = rv._scroll_gen
+
+        lm = getattr(rv, 'layout_manager', None)
+        cols = max(1, int(getattr(lm, 'cols', 1) or 1)) if lm else 1
+
+        prev_h_cb = getattr(rv, '_pending_h_cb', None)
+        if prev_h_cb and lm:
+            try:
+                lm.unbind(height=prev_h_cb)
+            except Exception:
+                pass
+            rv._pending_h_cb = None
+
+        def _get_pad_y(layout_mgr) -> float:
+            if not layout_mgr:
+                return 0.0
+            pad = list(getattr(layout_mgr, 'padding', None) or [0, 0, 0, 0])
+            if len(pad) >= 4:
+                return float(pad[1]) + float(pad[3])
+            if len(pad) >= 2:
+                return float(pad[1]) * 2.0
+            if len(pad) == 1:
+                return float(pad[0]) * 2.0
+            return 0.0
+
+        def _get_sp_y(layout_mgr) -> float:
+            if not layout_mgr:
+                return 0.0
+            sp = getattr(layout_mgr, 'spacing', 0)
+            if isinstance(sp, (list, tuple)):
+                return float(sp[1] if len(sp) > 1 else (sp[0] if sp else 0))
+            return float(sp or 0)
+
+        def _calc_h(n: int) -> float:
+            if not lm:
+                return float(n * dp(88))
+            item_h = float(lm.default_size[1] or dp(88))
+            sp_y = _get_sp_y(lm)
+            pad_y = _get_pad_y(lm)
+            rows = (n + cols - 1) // cols
+            if rows <= 0:
+                return pad_y
+            return pad_y + rows * item_h + max(0, rows - 1) * sp_y
 
         if reset:
             rv._restoring_scroll = True
@@ -4496,18 +4858,12 @@ class StockApp(MDApp):
             rv.refresh_from_data()
             rv.scroll_y = 1.0
 
-            lm = getattr(rv, 'layout_manager', None)
-
             def _compute_scrollable_h() -> float:
                 if lm is None or rv.height <= 0:
                     return 0.0
                 c_h = max(float(getattr(lm, 'height', 0) or 0), float(getattr(lm, 'minimum_height', 0) or 0))
                 if c_h <= 0 and new_data:
-                    item_h = float(lm.default_size[1] or dp(88))
-                    sp = float(lm.spacing or 0)
-                    pad = lm.padding or [0, 0, 0, 0]
-                    pad_y = float(pad[1]) + float(pad[3]) if len(pad) >= 4 else 0.0
-                    c_h = pad_y + len(new_data) * item_h + max(0, len(new_data) - 1) * sp
+                    c_h = _calc_h(len(new_data))
                 return max(0.0, c_h - float(rv.height))
 
             def _apply_top(*_):
@@ -4517,6 +4873,8 @@ class StockApp(MDApp):
                 eff = getattr(rv, 'effect_y', None)
                 if eff is not None:
                     eff.velocity = 0.0
+                    if hasattr(eff, 'overscroll'):
+                        eff.overscroll = 0.0
                     eff.min = -scrollable_h
                     eff.max = 0.0
                     eff.value = -scrollable_h
@@ -4542,60 +4900,77 @@ class StockApp(MDApp):
         old_count = len(rv.data)
         old_sy = max(0.0, min(1.0, float(rv.scroll_y)))
         vp_h = max(1.0, float(rv.height))
-        lm = getattr(rv, 'layout_manager', None)
-        if lm:
-            item_h = float(lm.default_size[1] or dp(88))
-            sp = float(lm.spacing or 0)
-            pad = lm.padding or [0, 0, 0, 0]
-            pad_y = float(pad[1]) + float(pad[3]) if len(pad) >= 4 else 0.0
-        else:
-            item_h, sp, pad_y = float(dp(88)), float(dp(8)), 0.0
-
-        def _calc_h(n: int) -> float:
-            if n <= 0:
-                return pad_y
-            return pad_y + n * item_h + max(0, n - 1) * sp
-
         old_h = float(lm.height) if (lm and getattr(lm, 'height', 0) > 0) else _calc_h(old_count)
         dist_from_top = (1.0 - old_sy) * max(0.0, old_h - vp_h)
 
         rv._restoring_scroll = True
-        rv.data.extend(new_data)
-        est_new_h = _calc_h(len(rv.data))
-        rv.refresh_from_data()
 
         def _apply_exact_scroll(*_):
             if getattr(rv, '_scroll_gen', 0) != gen:
                 return
             cur_vp_h = max(1.0, float(rv.height))
             cur_lm = getattr(rv, 'layout_manager', None)
-            actual_h = float(cur_lm.height) if (cur_lm and getattr(cur_lm, 'height', 0) > old_h) else est_new_h
+            lm_h = float(getattr(cur_lm, 'height', 0) or 0) if cur_lm else 0.0
+            actual_h = lm_h if lm_h > old_h else est_new_h
+            eff = getattr(rv, 'effect_y', None)
             if actual_h <= cur_vp_h:
                 target_sy = 1.0
-                if getattr(rv, 'effect_y', None):
-                    rv.effect_y.min = 0.0
-                    rv.effect_y.max = 0.0
-                    rv.effect_y.value = 0.0
-                    rv.effect_y.velocity = 0.0
+                if eff is not None:
+                    eff.min = 0.0
+                    eff.max = 0.0
+                    eff.value = 0.0
+                    eff.velocity = 0.0
+                    if hasattr(eff, 'overscroll'):
+                        eff.overscroll = 0.0
             else:
                 scrollable_h = max(1.0, actual_h - cur_vp_h)
                 clamped_dist = max(0.0, min(scrollable_h, dist_from_top))
                 target_sy = max(0.0, min(1.0, 1.0 - (clamped_dist / scrollable_h)))
                 target_eff = -target_sy * scrollable_h
-                if getattr(rv, 'effect_y', None):
-                    rv.effect_y.min = -scrollable_h
-                    rv.effect_y.max = 0.0
-                    rv.effect_y.value = target_eff
-            rv.scroll_y = target_sy
+                if eff is not None:
+                    if hasattr(eff, 'overscroll'):
+                        eff.overscroll = 0.0
+                    if old_sy <= 0.01:
+                        eff.velocity = 0.0
+                    eff.min = -scrollable_h
+                    eff.max = 0.0
+                    eff.value = target_eff
+            if lm_h >= actual_h - 1.0 or actual_h <= cur_vp_h:
+                rv.scroll_y = target_sy
+
+        def _on_lm_height(inst, val):
+            if getattr(rv, '_scroll_gen', 0) != gen:
+                try:
+                    inst.unbind(height=_on_lm_height)
+                except Exception:
+                    pass
+                return
+            if float(val or 0) > old_h:
+                _apply_exact_scroll()
+
+        if lm is not None:
+            rv._pending_h_cb = _on_lm_height
+            lm.bind(height=_on_lm_height)
+
+        rv.data.extend(new_data)
+        est_new_h = _calc_h(len(rv.data))
+        rv.refresh_from_data()
 
         def _release_scroll_lock(*_):
             if getattr(rv, '_scroll_gen', 0) != gen:
                 return
+            if lm is not None and getattr(rv, '_pending_h_cb', None) is _on_lm_height:
+                try:
+                    lm.unbind(height=_on_lm_height)
+                except Exception:
+                    pass
+                rv._pending_h_cb = None
+            _apply_exact_scroll()
             rv._restoring_scroll = False
             rv.loading_lock = False
 
         Clock.schedule_once(_apply_exact_scroll, 0)
-        Clock.schedule_once(_release_scroll_lock, 0.02)
+        Clock.schedule_once(_release_scroll_lock, 0.04)
 
     def build(self):
         Builder.load_string(KV_BUILDER)
@@ -5200,6 +5575,8 @@ class StockApp(MDApp):
         threading.Thread(target=self._online_activation_worker_mobile, daemon=True).start()
 
     def _online_activation_worker_mobile(self):
+        import requests
+
         BOT_TOKEN = "GITHUB_SECRET_TELEGRAM_BOT_TOKEN"
         MASTER_ADMIN_ID = "GITHUB_SECRET_TELEGRAM_ADMIN_ID"
         device_id = self.get_device_id()
@@ -5214,7 +5591,6 @@ class StockApp(MDApp):
             return
 
         try:
-            import requests
             requests.get('https://api.telegram.org', timeout=5)
         except Exception:
             def no_internet(dt):
@@ -5226,11 +5602,15 @@ class StockApp(MDApp):
             return
 
         Clock.schedule_once(lambda dt: setattr(self.online_act_btn, 'text', 'Envoi de la demande...'), 0)
-        msg = f'📱 **طلب تفعيل تطبيق MagPro Mobile**\n\n💻 **رقم الجهاز (ID):** `{device_id}`'
+        msg = (
+            f"📱 *Demande d'activation - {AppConstants.APP_NAME}*\n\n"
+            f"🏷 *Version :* `v{AppConstants.APP_VERSION}`\n"
+            f"💻 *ID Appareil :* `{device_id}`"
+        )
         reply_markup = {
-            "inline_keyboard": [
-                [{"text": "✅ تفعيل التطبيق", "callback_data": f"ACT_OK|MOB|{device_id}"}],
-                [{"text": "❌ رفض الطلب", "callback_data": f"ACT_NO|MOB|{device_id}"}]
+            'inline_keyboard': [
+                [{'text': '✅ Activer', 'callback_data': f'ACT_OK|MOB|{device_id}'}],
+                [{'text': '❌ Refuser', 'callback_data': f'ACT_NO|MOB|{device_id}'}],
             ]
         }
         try:
@@ -5291,11 +5671,16 @@ class StockApp(MDApp):
                                     expected_key = hashlib.sha256(salt.encode()).hexdigest().lower()
                                     requests.post(
                                         f'https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery',
-                                        json={'callback_query_id': cb_id, 'text': 'تم تفعيل التطبيق ✅'},
+                                        json={'callback_query_id': cb_id, 'text': 'Application activée ✅'},
                                     )
                                     requests.post(
                                         f'https://api.telegram.org/bot{BOT_TOKEN}/editMessageText',
-                                        json={'chat_id': MASTER_ADMIN_ID, 'message_id': msg_id, 'text': msg + '\n\n✅ **الحالة: تم التفعيل بنجاح**', 'parse_mode': 'Markdown'},
+                                        json={
+                                            'chat_id': MASTER_ADMIN_ID,
+                                            'message_id': msg_id,
+                                            'text': msg + '\n\n✅ *Statut : Activée avec succès*',
+                                            'parse_mode': 'Markdown',
+                                        },
                                     )
                                     is_activated = True
 
@@ -5313,11 +5698,16 @@ class StockApp(MDApp):
                                 elif parts[0] == 'ACT_NO':
                                     requests.post(
                                         f'https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery',
-                                        json={'callback_query_id': cb_id, 'text': 'تم الرفض ❌'},
+                                        json={'callback_query_id': cb_id, 'text': 'Demande refusée ❌'},
                                     )
                                     requests.post(
                                         f'https://api.telegram.org/bot{BOT_TOKEN}/editMessageText',
-                                        json={'chat_id': MASTER_ADMIN_ID, 'message_id': msg_id, 'text': msg + '\n\n❌ **الحالة: تم الرفض**', 'parse_mode': 'Markdown'},
+                                        json={
+                                            'chat_id': MASTER_ADMIN_ID,
+                                            'message_id': msg_id,
+                                            'text': msg + '\n\n❌ *Statut : Demande refusée*',
+                                            'parse_mode': 'Markdown',
+                                        },
                                     )
 
                                     def apply_reject_ui(dt):
@@ -5339,10 +5729,22 @@ class StockApp(MDApp):
                             expected_key = hashlib.sha256(salt.encode()).hexdigest().lower()
                             if received_key == expected_key:
                                 is_activated = True
-                                requests.post(
-                                    f'https://api.telegram.org/bot{BOT_TOKEN}/sendMessage',
-                                    json={'chat_id': MASTER_ADMIN_ID, 'text': f'✅ **تم تفعيل تطبيق الهاتف بنجاح!**\n💻 رقم الجهاز: `{device_id}`', 'parse_mode': 'Markdown'},
-                                )
+                                try:
+                                    requests.post(
+                                        f'https://api.telegram.org/bot{BOT_TOKEN}/sendMessage',
+                                        json={
+                                            'chat_id': MASTER_ADMIN_ID,
+                                            'text': (
+                                                f"✅ *Application activée avec succès !*\n\n"
+                                                f"📱 *Application :* {AppConstants.APP_NAME} (`v{AppConstants.APP_VERSION}`)\n"
+                                                f"💻 *ID Appareil :* `{device_id}`"
+                                            ),
+                                            'parse_mode': 'Markdown',
+                                        },
+                                        timeout=10,
+                                    )
+                                except Exception:
+                                    pass
 
                                 def apply_activation_ui_manual(dt, rk=text.strip()):
                                     if hasattr(self, 'field_key'):
@@ -6536,11 +6938,16 @@ class StockApp(MDApp):
         self.load_more_products(reset=True)
 
     def filter_products(self, instance, text):
+        if getattr(self, 'sm', None) and self.sm.current != 'products':
+            return
         if self._search_event:
             self._search_event.cancel()
         self._search_event = Clock.schedule_once(lambda dt: self.load_more_products(reset=True), 0.25)
 
     def load_more_products(self, reset: bool = False):
+        if reset and getattr(self, '_search_event', None):
+            self._search_event.cancel()
+            self._search_event = None
         if self.is_loading_more and not reset:
             return
         if not reset and not self.products_has_more:
@@ -6848,10 +7255,13 @@ class StockApp(MDApp):
                 threading.Thread(target=self._copy_image_uri_worker, args=(uri,), daemon=True).start()
 
     def _copy_image_uri_worker(self, uri):
+        stream = None
         try:
             from jnius import cast
             cur_act = cast('android.app.Activity', PythonActivity.mActivity)
             stream = cur_act.getContentResolver().openInputStream(uri)
+            if stream is None:
+                raise ValueError("Impossible d'ouvrir l'image sélectionnée.")
             temp_path = os.path.join(self.user_data_dir, 'temp_selected_image.jpg')
             with open(temp_path, 'wb') as out:
                 buf = bytearray(8192)
@@ -6860,11 +7270,16 @@ class StockApp(MDApp):
                     if n == -1:
                         break
                     out.write(buf[:n])
-            stream.close()
             if os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
                 Clock.schedule_once(lambda dt: self._dispatch_image_selection([temp_path]), 0)
         except Exception as exc:
             Clock.schedule_once(lambda dt, e=exc: self.notify(f'Erreur image : {e}', 'error'), 0)
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def _dispatch_image_selection(self, selection):
         if getattr(self, 'img_picker_dialog', None):
@@ -9551,6 +9966,11 @@ class StockApp(MDApp):
     def _append_entities_to_rv(self, rv_data: list, reset: bool, db_count: int, seq: int):
         if seq != self._entity_fetch_seq:
             return
+        is_sel = bool(getattr(self, 'entity_dialog', None) and self.entity_dialog.parent)
+        is_mgmt = bool(getattr(self, 'mgmt_dialog', None) and self.mgmt_dialog.parent)
+        if not is_sel and not is_mgmt:
+            self.is_loading_entities = False
+            return
         self.entities_has_more = db_count == 50
         if self.active_entity_rv:
             if reset:
@@ -11043,6 +11463,9 @@ class StockApp(MDApp):
     @mainthread
     def _append_history_to_rv(self, formatted: list, db_count: int, is_reset: bool, seq: int):
         if seq != self._history_fetch_seq:
+            return
+        if not getattr(self, 'pending_dialog', None) or not self.pending_dialog.parent:
+            self.is_loading_history = False
             return
         self.history_has_more = db_count == self.history_batch_size
         if is_reset and not formatted:
@@ -15252,7 +15675,7 @@ class StockApp(MDApp):
 
     def _update_import_progress_ui(self, done: int, total: int, added: int, skipped: int, item_name: str):
         widgets = getattr(self, '_import_progress_widgets', None)
-        if not widgets or not getattr(self, 'import_progress_dialog', None):
+        if not widgets or not getattr(self, 'import_progress_dialog', None) or not self.import_progress_dialog.parent:
             return
         pct = int((done / max(1, total)) * 100)
         widgets['bar'].value = pct
@@ -16084,7 +16507,7 @@ class StockApp(MDApp):
 
     def _update_backup_progress_ui(self, pct: int, step_text: str):
         widgets = getattr(self, '_backup_progress_widgets', None)
-        if not widgets or not getattr(self, 'backup_progress_dialog', None):
+        if not widgets or not getattr(self, 'backup_progress_dialog', None) or not self.backup_progress_dialog.parent:
             return
         pct = max(0, min(100, int(pct)))
         widgets['bar'].value = pct
@@ -16624,7 +17047,7 @@ class StockApp(MDApp):
 
     def _update_restore_progress_ui(self, pct: int, step_text: str):
         widgets = getattr(self, '_restore_progress_widgets', None)
-        if not widgets or not getattr(self, 'restore_progress_dialog', None):
+        if not widgets or not getattr(self, 'restore_progress_dialog', None) or not self.restore_progress_dialog.parent:
             return
         pct = max(0, min(100, int(pct)))
         widgets['bar'].value = pct
@@ -16771,6 +17194,7 @@ class StockApp(MDApp):
             threading.Thread(target=self._copy_restore_uri_worker, args=(uri,), daemon=True).start()
 
     def _copy_restore_uri_worker(self, uri):
+        stream = None
         try:
             from jnius import autoclass, cast
             cur_act = cast('android.app.Activity', PythonActivity.mActivity)
@@ -16779,15 +17203,20 @@ class StockApp(MDApp):
             try:
                 oc = autoclass('android.provider.OpenableColumns')
                 c = resolver.query(uri, None, None, None, None)
-                if c and c.moveToFirst():
-                    idx = c.getColumnIndex(oc.DISPLAY_NAME)
-                    if idx >= 0 and str(c.getString(idx)).lower().endswith('.db'):
-                        ext = '.db'
-                    c.close()
+                if c is not None:
+                    try:
+                        if c.moveToFirst():
+                            idx = c.getColumnIndex(oc.DISPLAY_NAME)
+                            if idx >= 0 and str(c.getString(idx)).lower().endswith('.db'):
+                                ext = '.db'
+                    finally:
+                        c.close()
             except Exception:
                 pass
             temp_path = os.path.join(self.user_data_dir, f'temp_restore{ext}')
             stream = resolver.openInputStream(uri)
+            if stream is None:
+                raise ValueError("Impossible d'ouvrir le fichier sélectionné.")
             with open(temp_path, 'wb') as out:
                 buf = bytearray(8192)
                 while True:
@@ -16795,26 +17224,34 @@ class StockApp(MDApp):
                     if n == -1:
                         break
                     out.write(buf[:n])
-            stream.close()
             Clock.schedule_once(lambda dt: self._confirm_restore(temp_path), 0)
         except Exception as exc:
             Clock.schedule_once(lambda dt, e=exc: self.notify(f'Erreur lecture fichier : {e}', 'error'), 0)
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def go_back(self):
         try:
             Window.release_all_keyboards()
+            if getattr(self, '_search_event', None):
+                self._search_event.cancel()
+                self._search_event = None
             self.editing_tx_id = None
             self.editing_doc_type = None
             self.editing_payment_amount = Decimal('0.00')
             self.editing_payment_method = AppConstants.PAY_DEFAULT
             self.editing_global_discount = Decimal('0.00')
             self.current_editing_date = None
-            if hasattr(self, 'search_field') and self.search_field:
-                self.search_field.set_raw_value('')
             self.cart = []
             self.selected_entity = None
             self.update_cart_button()
             self.sm.current = 'dashboard'
+            if hasattr(self, 'search_field') and self.search_field:
+                self.search_field.set_raw_value('')
             self._reset_notification_state(0)
         except Exception:
             self.sm.current = 'dashboard'
@@ -16827,7 +17264,7 @@ def send_error_to_telegram(error_traceback, error_type='Erreur Système'):
         BOT_TOKEN = "GITHUB_SECRET_TELEGRAM_BOT_TOKEN"
         MASTER_ADMIN_ID = "GITHUB_SECRET_TELEGRAM_ADMIN_ID"
 
-        if "GITHUB_SECRET" in BOT_TOKEN:
+        if "GITHUB_SECRET" in BOT_TOKEN or "GITHUB_SECRET" in MASTER_ADMIN_ID:
             return
 
         device_id = 'UNKNOWN'
@@ -16843,17 +17280,25 @@ def send_error_to_telegram(error_traceback, error_type='Erreur Système'):
         else:
             device_id = 'PC_WINDOWS'
 
+        err_type_map = {
+            'Console Exception Hook': 'Exception Non Gérée (Console)',
+            'App Critical Crash': "Arrêt Critique de l'Application",
+            'Crash Application': "Arrêt Critique de l'Application",
+        }
+        error_type_fr = err_type_map.get(str(error_type), str(error_type))
+
         time_now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        safe_traceback = error_traceback
+        safe_traceback = str(error_traceback or '').replace('```', "'''")
         if len(safe_traceback) > 3500:
-            safe_traceback = '... [TRUNCATED] ...\n' + safe_traceback[-3500:]
+            safe_traceback = '... [TRONQUÉ] ...\n' + safe_traceback[-3500:]
 
         msg = (
-            f'🚨 **تنبيه خطأ برمجي (CRASH REPORT)** 🚨\n\n'
-            f'📱 **الجهاز:** `{device_id}`\n'
-            f'⏰ **الوقت:** `{time_now}`\n'
-            f'📌 **نوع الخطأ:** {error_type}\n\n'
-            f'🛠 **التفاصيل:**\n```python\n{safe_traceback}\n```'
+            f"🚨 *RAPPORT D'ERREUR - {AppConstants.APP_NAME}* 🚨\n\n"
+            f"🏷 *Version :* `v{AppConstants.APP_VERSION}`\n"
+            f"📱 *Appareil :* `{device_id}`\n"
+            f"⏰ *Heure :* `{time_now}`\n"
+            f"📌 *Type :* {error_type_fr}\n\n"
+            f"🛠 *Détails :*\n```python\n{safe_traceback}\n```"
         )
         try:
             import requests
